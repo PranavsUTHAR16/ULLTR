@@ -504,152 +504,161 @@ class Model07Strategy:
         # 1. Update running price range for current active tranche
         if self.active_tranche and not self.active_tranche.is_closed:
             t = self.active_tranche
-            t.running_high = max(t.running_high, high_px)
-            t.running_low = min(t.running_low, low_px)
 
-            # Update live option quotes for current active tranche
-            if quotes_lookup:
-                if (t.ce_strike, "CE") in quotes_lookup:
-                    t.ce_cur_px = quotes_lookup[(t.ce_strike, "CE")]
-                if (t.pe_strike, "PE") in quotes_lookup:
-                    t.pe_cur_px = quotes_lookup[(t.pe_strike, "PE")]
+            # Only evaluate active tranche on bars during or after its entry time
+            if bar_time_str >= t.entry_time:
+                t.running_high = max(t.running_high, high_px)
+                t.running_low = min(t.running_low, low_px)
 
-            # Check Upside / Downside Breach
-            ce_breach_now = t.running_high >= t.ce_strike
-            pe_breach_now = t.running_low <= t.pe_strike
+                # Update live option quotes for current active tranche
+                if quotes_lookup:
+                    if (t.ce_strike, "CE") in quotes_lookup:
+                        t.ce_cur_px = quotes_lookup[(t.ce_strike, "CE")]
+                    if (t.pe_strike, "PE") in quotes_lookup:
+                        t.pe_cur_px = quotes_lookup[(t.pe_strike, "PE")]
 
-            if ce_breach_now and pe_breach_now:
-                # Case D: Extreme Double Breach
-                t.ce_breached = True
-                t.pe_breached = True
-                t.ce_exit_px = t.ce_entry_px * 2.0
-                t.pe_exit_px = t.pe_entry_px * 2.0
-                t.gross_points = t.total_entry_prem - (t.ce_exit_px + t.pe_exit_px)
-                t.net_points = t.gross_points - self.friction_pt
-                t.realized_pnl = t.net_points * self.units_traded
-                t.roi_pct = (t.realized_pnl / self.margin_deployed) * 100.0
-                t.exit_reason = "DOUBLE_BREACH_STOP"
-                t.is_closed = True
-                t.exit_actual_time = bar_time_str
+                # Check Upside / Downside Breach
+                ce_breach_now = t.running_high >= t.ce_strike
+                pe_breach_now = t.running_low <= t.pe_strike
 
-                self.closed_tranches.append(t)
-                self.active_tranche = None
+                if ce_breach_now and pe_breach_now:
+                    # Case D: Extreme Double Breach
+                    t.ce_breached = True
+                    t.pe_breached = True
+                    ce_quote = t.ce_cur_px if t.ce_cur_px > 0 else self.last_quotes_lookup.get((t.ce_strike, "CE"), 0.0)
+                    pe_quote = t.pe_cur_px if t.pe_cur_px > 0 else self.last_quotes_lookup.get((t.pe_strike, "PE"), 0.0)
+                    t.ce_exit_px = ce_quote if ce_quote > 0 else (t.ce_entry_px * 2.0)
+                    t.pe_exit_px = pe_quote if pe_quote > 0 else (t.pe_entry_px * 2.0)
+                    t.gross_points = t.total_entry_prem - (t.ce_exit_px + t.pe_exit_px)
+                    t.net_points = t.gross_points - self.friction_pt
+                    t.realized_pnl = t.net_points * self.units_traded
+                    t.roi_pct = (t.realized_pnl / self.margin_deployed) * 100.0
+                    t.exit_reason = "DOUBLE_BREACH_STOP"
+                    t.is_closed = True
+                    t.exit_actual_time = bar_time_str
 
-                events.append({
-                    "event": "DOUBLE_BREACH_STOP",
-                    "tranche": t.to_dict(),
-                    "message": (
-                        f"🚨 <b>MODEL 07 [DOUBLE BREACH STOP] — TRANCHE {t.tranche_id}/5</b>\n"
-                        f"• Spot High: <b>{t.running_high:.2f}</b> (>= {t.ce_strike}) & Low: <b>{t.running_low:.2f}</b> (<= {t.pe_strike})\n"
-                        f"• Both legs stopped at 2.0x premium!\n"
-                        f"• CE Exit: ₹{t.ce_exit_px:.2f} | PE Exit: ₹{t.pe_exit_px:.2f}\n"
-                        f"• Net Points: <b>{t.net_points:+5.2f} pts</b> | Net Loss: <b>₹{t.realized_pnl:+,.2f}</b>\n"
-                        f"• ⏱️ Closed at {bar_time_str} IST"
-                    )
-                })
+                    self.closed_tranches.append(t)
+                    self.active_tranche = None
 
-            elif ce_breach_now and not t.ce_breached:
-                # Case B: CE leg breached -> stop CE, wing harvest PE
-                t.ce_breached = True
-                t.ce_exit_px = min(t.ce_entry_px * 2.0, max(t.ce_entry_px * 1.5, t.ce_entry_px + 15.0))
-                t.pe_exit_px = max(0.20, t.pe_entry_px * 0.30)
-                t.gross_points = t.total_entry_prem - (t.ce_exit_px + t.pe_exit_px)
-                t.net_points = t.gross_points - self.friction_pt
-                t.realized_pnl = t.net_points * self.units_traded
-                t.roi_pct = (t.realized_pnl / self.margin_deployed) * 100.0
-                t.exit_reason = "CE_BREACH_PE_WING_HARVEST"
-                t.is_closed = True
-                t.exit_actual_time = bar_time_str
+                    events.append({
+                        "event": "DOUBLE_BREACH_STOP",
+                        "tranche": t.to_dict(),
+                        "message": (
+                            f"🚨 <b>MODEL 07 [DOUBLE BREACH STOP] — TRANCHE {t.tranche_id}/5</b>\n"
+                            f"• Spot High: <b>{t.running_high:.2f}</b> (>= {t.ce_strike}) & Low: <b>{t.running_low:.2f}</b> (<= {t.pe_strike})\n"
+                            f"• Both legs stopped at market!\n"
+                            f"• CE Exit: ₹{t.ce_exit_px:.2f} | PE Exit: ₹{t.pe_exit_px:.2f}\n"
+                            f"• Net Points: <b>{t.net_points:+5.2f} pts</b> | Net Loss: <b>₹{t.realized_pnl:+,.2f}</b>\n"
+                            f"• ⏱️ Closed at {bar_time_str} IST"
+                        )
+                    })
 
-                self.closed_tranches.append(t)
-                self.active_tranche = None
+                elif ce_breach_now and not t.ce_breached:
+                    # Case B: CE leg breached -> stop CE at market, wing harvest PE at market
+                    t.ce_breached = True
+                    ce_quote = t.ce_cur_px if t.ce_cur_px > 0 else self.last_quotes_lookup.get((t.ce_strike, "CE"), 0.0)
+                    pe_quote = t.pe_cur_px if t.pe_cur_px > 0 else self.last_quotes_lookup.get((t.pe_strike, "PE"), 0.0)
+                    t.ce_exit_px = ce_quote if ce_quote > 0 else min(t.ce_entry_px * 2.0, max(t.ce_entry_px * 1.5, t.ce_entry_px + 15.0))
+                    t.pe_exit_px = pe_quote if pe_quote > 0 else max(0.20, t.pe_entry_px * 0.30)
+                    t.gross_points = t.total_entry_prem - (t.ce_exit_px + t.pe_exit_px)
+                    t.net_points = t.gross_points - self.friction_pt
+                    t.realized_pnl = t.net_points * self.units_traded
+                    t.roi_pct = (t.realized_pnl / self.margin_deployed) * 100.0
+                    t.exit_reason = "CE_BREACH_PE_WING_HARVEST"
+                    t.is_closed = True
+                    t.exit_actual_time = bar_time_str
 
-                events.append({
-                    "event": "CE_BREACH_PE_WING_HARVEST",
-                    "tranche": t.to_dict(),
-                    "message": (
-                        f"🛑 <b>MODEL 07 [CALL BREACH & PUT WING HARVEST] — TRANCHE {t.tranche_id}/5</b>\n"
-                        f"• Spot High <b>{t.running_high:.2f}</b> breached Call Barrier <b>{t.ce_strike} CE</b>\n"
-                        f"• CE Leg Stopped: ₹{t.ce_entry_px:.2f} ➔ ₹{t.ce_exit_px:.2f} ({t.ce_entry_px - t.ce_exit_px:+5.2f} pts)\n"
-                        f"• Surviving PE Harvested: ₹{t.pe_entry_px:.2f} ➔ ₹{t.pe_exit_px:.2f} ({t.pe_entry_px - t.pe_exit_px:+5.2f} pts)\n"
-                        f"• Net Tranche PnL: <b>{t.net_points:+5.2f} pts</b> | <b>₹{t.realized_pnl:+,.2f}</b>\n"
-                        f"• ⏱️ Triggered at {bar_time_str} IST"
-                    )
-                })
+                    self.closed_tranches.append(t)
+                    self.active_tranche = None
 
-            elif pe_breach_now and not t.pe_breached:
-                # Case C: PE leg breached -> stop PE, wing harvest CE
-                t.pe_breached = True
-                t.pe_exit_px = min(t.pe_entry_px * 2.0, max(t.pe_entry_px * 1.5, t.pe_entry_px + 15.0))
-                t.ce_exit_px = max(0.20, t.ce_entry_px * 0.30)
-                t.gross_points = t.total_entry_prem - (t.pe_exit_px + t.ce_exit_px)
-                t.net_points = t.gross_points - self.friction_pt
-                t.realized_pnl = t.net_points * self.units_traded
-                t.roi_pct = (t.realized_pnl / self.margin_deployed) * 100.0
-                t.exit_reason = "PE_BREACH_CE_WING_HARVEST"
-                t.is_closed = True
-                t.exit_actual_time = bar_time_str
+                    events.append({
+                        "event": "CE_BREACH_PE_WING_HARVEST",
+                        "tranche": t.to_dict(),
+                        "message": (
+                            f"🛑 <b>MODEL 07 [CALL BREACH & PUT WING HARVEST] — TRANCHE {t.tranche_id}/5</b>\n"
+                            f"• Spot High <b>{t.running_high:.2f}</b> breached Call Barrier <b>{t.ce_strike} CE</b>\n"
+                            f"• CE Leg Stopped: ₹{t.ce_entry_px:.2f} ➔ ₹{t.ce_exit_px:.2f} ({t.ce_entry_px - t.ce_exit_px:+5.2f} pts)\n"
+                            f"• Surviving PE Harvested: ₹{t.pe_entry_px:.2f} ➔ ₹{t.pe_exit_px:.2f} ({t.pe_entry_px - t.pe_exit_px:+5.2f} pts)\n"
+                            f"• Net Tranche PnL: <b>{t.net_points:+5.2f} pts</b> | <b>₹{t.realized_pnl:+,.2f}</b>\n"
+                            f"• ⏱️ Triggered at {bar_time_str} IST"
+                        )
+                    })
 
-                self.closed_tranches.append(t)
-                self.active_tranche = None
+                elif pe_breach_now and not t.pe_breached:
+                    # Case C: PE leg breached -> stop PE at market, wing harvest CE at market
+                    t.pe_breached = True
+                    pe_quote = t.pe_cur_px if t.pe_cur_px > 0 else self.last_quotes_lookup.get((t.pe_strike, "PE"), 0.0)
+                    ce_quote = t.ce_cur_px if t.ce_cur_px > 0 else self.last_quotes_lookup.get((t.ce_strike, "CE"), 0.0)
+                    t.pe_exit_px = pe_quote if pe_quote > 0 else min(t.pe_entry_px * 2.0, max(t.pe_entry_px * 1.5, t.pe_entry_px + 15.0))
+                    t.ce_exit_px = ce_quote if ce_quote > 0 else max(0.20, t.ce_entry_px * 0.30)
+                    t.gross_points = t.total_entry_prem - (t.pe_exit_px + t.ce_exit_px)
+                    t.net_points = t.gross_points - self.friction_pt
+                    t.realized_pnl = t.net_points * self.units_traded
+                    t.roi_pct = (t.realized_pnl / self.margin_deployed) * 100.0
+                    t.exit_reason = "PE_BREACH_CE_WING_HARVEST"
+                    t.is_closed = True
+                    t.exit_actual_time = bar_time_str
 
-                events.append({
-                    "event": "PE_BREACH_CE_WING_HARVEST",
-                    "tranche": t.to_dict(),
-                    "message": (
-                        f"🛑 <b>MODEL 07 [PUT BREACH & CALL WING HARVEST] — TRANCHE {t.tranche_id}/5</b>\n"
-                        f"• Spot Low <b>{t.running_low:.2f}</b> breached Put Barrier <b>{t.pe_strike} PE</b>\n"
-                        f"• PE Leg Stopped: ₹{t.pe_entry_px:.2f} ➔ ₹{t.pe_exit_px:.2f} ({t.pe_entry_px - t.pe_exit_px:+5.2f} pts)\n"
-                        f"• Surviving CE Harvested: ₹{t.ce_entry_px:.2f} ➔ ₹{t.ce_exit_px:.2f} ({t.ce_entry_px - t.ce_exit_px:+5.2f} pts)\n"
-                        f"• Net Tranche PnL: <b>{t.net_points:+5.2f} pts</b> | <b>₹{t.realized_pnl:+,.2f}</b>\n"
-                        f"• ⏱️ Triggered at {bar_time_str} IST"
-                    )
-                })
+                    self.closed_tranches.append(t)
+                    self.active_tranche = None
 
-            # Check Normal 60-Minute Decay Exit (time reached or passed target)
-            elif bar_time_str >= t.exit_time:
-                # Check if there is a next tranche scheduled to start at this roll time
-                next_tranche_info = None
-                for n_idx, (n_entry, n_exit) in enumerate(self.tranche_schedules, start=1):
-                    if n_entry == t.exit_time and n_idx not in self.executed_tranche_indices:
-                        next_tranche_info = (n_idx, n_entry, n_exit)
-                        break
+                    events.append({
+                        "event": "PE_BREACH_CE_WING_HARVEST",
+                        "tranche": t.to_dict(),
+                        "message": (
+                            f"🛑 <b>MODEL 07 [PUT BREACH & CALL WING HARVEST] — TRANCHE {t.tranche_id}/5</b>\n"
+                            f"• Spot Low <b>{t.running_low:.2f}</b> breached Put Barrier <b>{t.pe_strike} PE</b>\n"
+                            f"• PE Leg Stopped: ₹{t.pe_entry_px:.2f} ➔ ₹{t.pe_exit_px:.2f} ({t.pe_entry_px - t.pe_exit_px:+5.2f} pts)\n"
+                            f"• Surviving CE Harvested: ₹{t.ce_entry_px:.2f} ➔ ₹{t.ce_exit_px:.2f} ({t.ce_entry_px - t.ce_exit_px:+5.2f} pts)\n"
+                            f"• Net Tranche PnL: <b>{t.net_points:+5.2f} pts</b> | <b>₹{t.realized_pnl:+,.2f}</b>\n"
+                            f"• ⏱️ Triggered at {bar_time_str} IST"
+                        )
+                    })
 
-                if next_tranche_info is not None:
-                    n_idx, n_entry, n_exit = next_tranche_info
-                    # Candidate strikes for next tranche
-                    atm_next = round(close_px / 50.0) * 50.0
-                    ce_next = atm_next + self.otm_offset
-                    pe_next = atm_next - self.otm_offset
+                # Check Normal 60-Minute Decay Exit (time reached or passed target)
+                elif bar_time_str >= t.exit_time:
+                    # Check if there is a next tranche scheduled to start at this roll time
+                    next_tranche_info = None
+                    for n_idx, (n_entry, n_exit) in enumerate(self.tranche_schedules, start=1):
+                        if n_entry == t.exit_time and n_idx not in self.executed_tranche_indices:
+                            next_tranche_info = (n_idx, n_entry, n_exit)
+                            break
 
-                    if ce_next == t.ce_strike and pe_next == t.pe_strike:
-                        # STRIKES UNCHANGED: DO NOT EXIT AND RE-ENTER!
-                        # Seamlessly roll window forward into next tranche without paying transaction friction
-                        old_exit = t.exit_time
-                        t.exit_time = n_exit
-                        if n_idx not in t.tranches_covered:
-                            t.tranches_covered.append(n_idx)
-                        self.executed_tranche_indices.add(n_idx)
+                    if next_tranche_info is not None:
+                        n_idx, n_entry, n_exit = next_tranche_info
+                        # Candidate strikes for next tranche
+                        atm_next = round(close_px / 50.0) * 50.0
+                        ce_next = atm_next + self.otm_offset
+                        pe_next = atm_next - self.otm_offset
 
-                        label = f"T{'-T'.join(str(x) for x in t.tranches_covered)}"
-                        events.append({
-                            "event": "TRANCHE_ROLLED_OVER",
-                            "tranche": t.to_dict(),
-                            "message": (
-                                f"🔄 <b>MODEL 07 [STRIKES UNCHANGED — POSITION ROLLED FORWARD]</b>\n"
-                                f"• Current Strikes: <b>{t.ce_strike:.0f} CE / {t.pe_strike:.0f} PE</b> (ATM: <b>{atm_next:.0f}</b>)\n"
-                                f"• Next roll strikes match existing strangle. Skipping redundant exit & re-entry!\n"
-                                f"• 💰 Friction Saved: <b>+{self.friction_pt:.2f} pts (₹{self.friction_pt * self.units_traded:,.2f})</b>\n"
-                                f"• Seamlessly holding into {label} (Window: <b>{t.entry_time} ➔ {n_exit} IST</b>)\n"
-                                f"• ⏱️ Rolled at {bar_time_str} IST"
-                            )
-                        })
+                        if ce_next == t.ce_strike and pe_next == t.pe_strike:
+                            # STRIKES UNCHANGED: DO NOT EXIT AND RE-ENTER!
+                            # Seamlessly roll window forward into next tranche without paying transaction friction
+                            old_exit = t.exit_time
+                            t.exit_time = n_exit
+                            if n_idx not in t.tranches_covered:
+                                t.tranches_covered.append(n_idx)
+                            self.executed_tranche_indices.add(n_idx)
+
+                            label = f"T{'-T'.join(str(x) for x in t.tranches_covered)}"
+                            events.append({
+                                "event": "TRANCHE_ROLLED_OVER",
+                                "tranche": t.to_dict(),
+                                "message": (
+                                    f"🔄 <b>MODEL 07 [STRIKES UNCHANGED — POSITION ROLLED FORWARD]</b>\n"
+                                    f"• Current Strikes: <b>{t.ce_strike:.0f} CE / {t.pe_strike:.0f} PE</b> (ATM: <b>{atm_next:.0f}</b>)\n"
+                                    f"• Next roll strikes match existing strangle. Skipping redundant exit & re-entry!\n"
+                                    f"• 💰 Friction Saved: <b>+{self.friction_pt:.2f} pts (₹{self.friction_pt * self.units_traded:,.2f})</b>\n"
+                                    f"• Seamlessly holding into {label} (Window: <b>{t.entry_time} ➔ {n_exit} IST</b>)\n"
+                                    f"• ⏱️ Rolled at {bar_time_str} IST"
+                                )
+                            })
+                        else:
+                            # Strikes have changed: close current tranche normally
+                            self._close_normal_decay(t, close_px, bar_time_str, quotes_lookup, events)
                     else:
-                        # Strikes have changed: close current tranche normally
+                        # Final tranche reached (14:30) or no matching next tranche: close normally
                         self._close_normal_decay(t, close_px, bar_time_str, quotes_lookup, events)
-                else:
-                    # Final tranche reached (14:30) or no matching next tranche: close normally
-                    self._close_normal_decay(t, close_px, bar_time_str, quotes_lookup, events)
 
         # 2. Check Tranche Entry Triggers
         # Tranche entries occur at: 09:30, 10:30, 11:30, 12:30, 13:30
