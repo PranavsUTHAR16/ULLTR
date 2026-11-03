@@ -41,6 +41,8 @@ def run_live(engine: MultiModelEngine):
     last_telegram_time = time.time()
     last_heartbeat_hour = -1
     market_open_refreshed = False
+    last_1m_candle_minute = -1
+    last_5m_candle_minute = -1
     
     while True:
         try:
@@ -74,32 +76,44 @@ def run_live(engine: MultiModelEngine):
                     engine.execute_0918_dual_model_entry()
                     if len(engine.strategy6.active_positions) > 0:
                         entry_triggered = True
+
+            # 3. Detect 1-Minute and 5-Minute Candle Closes (Strict Candle Close Execution)
+            if now_dt.minute != last_1m_candle_minute:
+                candle_time_str = now_dt.strftime("%H:%M")
+                # Evaluate 1-min candle close SL / Safe Wing Harvesting
+                engine.on_1m_candle_close(current_time_str=candle_time_str)
+                last_1m_candle_minute = now_dt.minute
+
+                # Evaluate 5-min candle close for Option Buying signals & exits
+                if now_dt.minute % 5 == 0 and now_dt.minute != last_5m_candle_minute:
+                    engine.on_5m_candle_close(current_time_str=candle_time_str)
+                    last_5m_candle_minute = now_dt.minute
                 
-            # 3. Monitor active positions & trailing stops
+            # 4. Monitor active positions (Updates live MTM telemetry; strictly no intra-candle tick exits)
             engine.update_and_monitor()
                 
-            # 4. Render terminal status dashboard once per second
+            # 5. Render terminal status dashboard once per second
             if time.time() - last_render_time >= 1.0:
                 engine.render_dashboard()
                 last_render_time = time.time()
 
-            # 5. Send 15-second Telegram model updates while positions are active
+            # 6. Send 15-second Telegram model updates while positions are active
             if (engine.active_positions or engine.closed_positions) and (time.time() - last_telegram_time >= 15.0):
                 engine.send_telegram_model_periodic_updates()
                 last_telegram_time = time.time()
 
-            # 6. Send Hourly Telegram Heartbeat when idle (10:00, 11:00, 12:00, 13:00, 14:00)
+            # 7. Send Hourly Telegram Heartbeat when idle (10:00, 11:00, 12:00, 13:00, 14:00)
             if not engine.active_positions and now_dt.minute == 0 and now_dt.hour != last_heartbeat_hour and 9 <= now_dt.hour <= 15:
                 engine.send_telegram_periodic_heartbeat()
                 last_heartbeat_hour = now_dt.hour
 
-            # 7. Check 15:00:00 Squareoff for Strategy 6 & EOD Broadcast
+            # 8. Check 15:00:00 Squareoff for Strategy 6 & Option Buying & EOD Broadcast
             if not eod_squareoff_done and now >= dtime(15, 0, 0):
                 engine.execute_eod_squareoff()
                 eod_squareoff_done = True
-                print("\n🏁 15:00:00 Strategy 6 squared off and EOD broadcast sent.")
+                print("\n🏁 15:00:00 Strategy 6 & Option Buying squared off and EOD broadcast sent.")
 
-            # 8. Check 15:00:05 Session Exit
+            # 9. Check 15:00:05 Session Exit
             if now >= dtime(exit_h, exit_m, exit_s):
                 print("\n🏁 15:00:05 Trading session completed. Exiting forward test loop.")
                 raw_logger.close()
@@ -118,16 +132,20 @@ def run_live(engine: MultiModelEngine):
             time.sleep(5.0)
 
 def run_dry_run(engine: MultiModelEngine):
-    """Simulates Strategy 6 strike selection, allocation, and stop-loss monitoring."""
+    """Simulates Model V8 Barbell Portfolio (Model V6.6 + Option Buying <=155)."""
     s6_lots = engine.config.strategy6.total_lots
     print("=" * 85)
-    print(f"🏃 RUNNING FORWARD TESTER DRY-RUN SIMULATION (STRATEGY 6 @ {s6_lots} LOTS)")
-    print(f"  • Model 1: STRATEGY_6 (Vol-Adaptive Regime Engine @ {s6_lots} Lots / ₹50L Cap)")
+    print(f"🏃 RUNNING MODEL V8 BARBELL PORTFOLIO DRY-RUN SIMULATION")
+    print(f"  • Tranche 1: STRATEGY_6 / Model V6.6 (Theta Seller @ {s6_lots} Lots / ₹50L Cap)")
+    print(f"  • Tranche 2: OPTION_BUYING (Long Convexity <=155 Premium / 2-20 Dynamic Lots)")
     print("=" * 85)
     
     print(f"\nStep 1: Simulating Strategy 6 09:18 AM Entry ({s6_lots} Lots)...")
     engine.execute_0918_dual_model_entry()
     
+    print("\nStep 2: Simulating 5-Minute Candle Close Check for Option Buying...")
+    engine.on_5m_candle_close()
+
     time.sleep(1.0)
     engine.render_dashboard()
 

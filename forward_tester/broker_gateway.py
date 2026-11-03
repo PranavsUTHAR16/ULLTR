@@ -209,9 +209,24 @@ class UpstoxBrokerGateway:
             elif not error_msg:
                 error_msg = response_json.get("message", f"HTTP Status {status_code}")
 
+        # Check if error is due to insufficient margin/funds in Upstox account
+        is_margin_error = False
+        error_msg_lower = (error_msg or "").lower()
+        resp_str_lower = str(response_json).lower()
+        if (
+            "udapi100057" in resp_str_lower
+            or "udapi100058" in resp_str_lower
+            or "insufficient margin" in error_msg_lower
+            or "insufficient funds" in error_msg_lower
+            or "insufficient balance" in error_msg_lower
+            or ("margin" in error_msg_lower and any(k in error_msg_lower for k in ["required", "insufficient", "shortfall", "available"]))
+        ):
+            is_margin_error = True
+
         result = {
             "api_version": api_version,
             "is_success": is_success,
+            "is_margin_error": is_margin_error,
             "status_code": status_code,
             "order_ids": order_ids,
             "primary_order_id": order_ids[0] if order_ids else "",
@@ -230,6 +245,11 @@ class UpstoxBrokerGateway:
         }
         
         return result
+
+    @staticmethod
+    def is_margin_rejection(result: Dict[str, Any]) -> bool:
+        """Returns True if the order response was rejected due to margin shortfall."""
+        return result.get("is_margin_error", False)
 
     def place_order(self, *args, **kwargs):
         """Default alias pointing to V3 HFT implementation."""
