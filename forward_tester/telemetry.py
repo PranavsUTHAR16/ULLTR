@@ -68,6 +68,7 @@ class TickPnLTelemetryStreamer:
 
         self.buffer = deque()
         self.leg_buffer = deque()
+        self.trade_buffer = deque()
         self.lock = threading.Lock()
         self.running = False
         self.worker_thread: Optional[threading.Thread] = None
@@ -369,8 +370,8 @@ class TickPnLTelemetryStreamer:
         self._last_total_pnl["OPTION_BUYING"] = ob_tot
 
     def sync_trade_to_clickhouse(self, pos: Any):
-        """Asynchronously writes trade execution record to ClickHouse default.strategy_trades."""
-        if not self.enabled or not self.client:
+        """Asynchronously enqueues trade execution record for ClickHouse batch flush."""
+        if not self.enabled:
             return
         try:
             now_dt = datetime.now()
@@ -399,18 +400,10 @@ class TickPnLTelemetryStreamer:
                 str(getattr(pos, "broker_order_id", "")),
                 str(getattr(pos, "broker_status", ""))
             ]
-            self.client.insert(
-                "strategy_trades",
-                [row],
-                column_names=[
-                    "timestamp", "date", "model_id", "underlying", "expiry", "symbol",
-                    "strike", "option_type", "leg_type", "lots", "lot_size", "entry_price",
-                    "current_price", "exit_price", "pnl", "status", "direction",
-                    "spot_entry_price", "spot_sl_price", "broker_order_id", "broker_status"
-                ]
-            )
+            with self.lock:
+                self.trade_buffer.append(row)
         except Exception as e:
-            logger.warning(f"Error syncing trade to ClickHouse: {e}")
+            logger.warning(f"Error buffering trade execution: {e}")
 
     def _flush_loop(self):
         """Continuously flushes buffer in micro-batches to ClickHouse."""
@@ -419,17 +412,20 @@ class TickPnLTelemetryStreamer:
             self.flush()
 
     def flush(self):
-        """Flushes buffered records to ClickHouse."""
+        """Flushes buffered records to ClickHouse sequentially from single worker thread."""
         if not self.enabled or not self.client:
             return
 
         batch: List[List[Any]] = []
         leg_batch: List[List[Any]] = []
+        trade_batch: List[List[Any]] = []
         with self.lock:
             while self.buffer:
                 batch.append(self.buffer.popleft())
             while self.leg_buffer:
                 leg_batch.append(self.leg_buffer.popleft())
+            while self.trade_buffer:
+                trade_batch.append(self.trade_buffer.popleft())
 
         if batch:
             try:
@@ -486,6 +482,21 @@ class TickPnLTelemetryStreamer:
                 )
             except Exception as e:
                 logger.warning(f"Error inserting leg batch of {len(leg_batch)} rows into ClickHouse: {e}")
+
+        if trade_batch:
+            try:
+                self.client.insert(
+                    "strategy_trades",
+                    trade_batch,
+                    column_names=[
+                        "timestamp", "date", "model_id", "underlying", "expiry", "symbol",
+                        "strike", "option_type", "leg_type", "lots", "lot_size", "entry_price",
+                        "current_price", "exit_price", "pnl", "status", "direction",
+                        "spot_entry_price", "spot_sl_price", "broker_order_id", "broker_status"
+                    ]
+                )
+            except Exception as e:
+                logger.warning(f"Error inserting trade batch of {len(trade_batch)} rows into ClickHouse: {e}")
 
     def close(self):
         """Shuts down background worker and flushes remaining buffer."""
