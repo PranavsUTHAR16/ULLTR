@@ -17,6 +17,8 @@ class Strategy6Config:
     
     rv5_window: int = 5
     lr_window: int = 5
+    rv5_p33: float = 1.61            # P33 RV5 percentile matching Model 06 / V8 calibrated backtest
+    rv5_p67: float = 2.35            # P67 RV5 percentile matching Model 06 / V8 calibrated backtest
     
     alloc_lr: Dict[Tuple[str, str], Tuple[int, int, float]] = field(default_factory=lambda: {
         ('Low',    'Falling'): (15,  5, 1.75),
@@ -35,6 +37,13 @@ class Strategy6Config:
         ('High', 'Falling'), ('Low', 'Rising')
     })
     min_price: float = 1.0
+
+    # Model V6.6 Enhancements: Aggressive Safe Wing Harvesting & Reversal Bounding
+    safe_wing_roll_enabled: bool = True
+    safe_wing_target_premium: float = 12.0
+    safe_wing_sl_mult: float = 1.75
+    safe_wing_roll_cutoff_time: str = "14:15"
+    sl_on_candle_close_only: bool = True  # Strictly evaluate SL on 1m candle close
 
 
 @dataclass
@@ -135,9 +144,9 @@ class CASModelConfig:
 class Model07Config:
     """
     Configuration parameters for Model 07: Pure Nifty OTM Volatility Risk Premium (VRP) Harvesting Engine.
-    Executes 5 rolling 60-minute tranches of 100pt OTM short strangles with dynamic breach stop and wing harvesting.
+    [RETIRED] Decommissioned and retired per Model V8 Barbell Portfolio standard.
     """
-    enabled: bool = True
+    enabled: bool = False
     lots: int = 1                               # 1 Lot = 65 units base pilot (5 lots = 325 units, 10 lots = 650 units)
     lot_size: int = 65                          # NIFTY lot size
     margin_per_lot: float = 250000.0            # ₹2,50,000 (₹250k) margin anchor per lot
@@ -161,9 +170,38 @@ class Model07Config:
 
 
 @dataclass
+class OptionBuyingConfig:
+    """
+    Configuration parameters for Model V8 Volatility Option Buying Engine:
+    - Strike Premium <= 155 front weekly options.
+    - 5-factor dynamic risk sizing (2 to 20 lots).
+    - Fused SDHO Kinematics & GEX Gamma Wall breakout & mean-reversion signals.
+    - Strict 5-minute candle close execution (TWAP cross, wall breach SL, 15:00 EOD).
+    """
+    enabled: bool = True
+    underlying: str = "NIFTY"
+    max_premium: float = 155.0
+    min_lots: int = 2
+    max_lots: int = 20
+    nifty_lot_size: int = 65
+    friction_pts: float = 0.50
+    timeframe_min: int = 5
+    entry_start_time: str = "09:25"
+    entry_end_time: str = "13:45"
+    exit_time: str = "15:00"
+    max_trades_per_day: int = 2
+    pcr_imbalance_thresh: float = 0.20
+    pcr_mr_thresh: float = 0.25
+    gwall_spread_min: float = 150.0
+    gwall_proximity: float = 20.0
+    gwall_sl_offset: float = 35.0
+
+
+@dataclass
 class MultiModelConfig:
     """Master configuration holding all modular strategy configs."""
     strategy6: Strategy6Config = field(default_factory=Strategy6Config)
+    option_buying: OptionBuyingConfig = field(default_factory=OptionBuyingConfig)
     model_0216: Model0216Config = field(default_factory=Model0216Config)
     dynamic_dte: DynamicDTEConfig = field(default_factory=DynamicDTEConfig)
     ultra_tsmom: UltraTSMOMConfig = field(default_factory=UltraTSMOMConfig)

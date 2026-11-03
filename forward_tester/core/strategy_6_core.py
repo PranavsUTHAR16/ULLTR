@@ -47,11 +47,12 @@ def compute_rv_slope(rv5_window: np.ndarray) -> float:
 def classify_micro_regime(
     rv5: float,
     slope: float,
-    p33: float = 0.14,
-    p67: float = 0.18
+    p33: float = 1.61,
+    p67: float = 2.35
 ) -> Tuple[str, str]:
     """
     Classifies market into one of 6 micro-regimes using dynamic percentiles of RV5 distribution.
+    RV5 is computed as std(5d) * sqrt(375 * 252) matching Model 06 / Model V8 calibrated backtest.
     RV band: Low (< p33), Medium (p33 <= rv5 < p67), High (>= p67).
     Slope dir: Rising (> 0), Falling (<= 0).
     """

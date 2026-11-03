@@ -15,34 +15,54 @@ from typing import Dict, List, Optional, Any, Tuple
 import pandas as pd
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from forward_tester.config import MultiModelConfig, Strategy6Config
+from forward_tester.config import MultiModelConfig, Strategy6Config, OptionBuyingConfig
 from forward_tester.position import ForwardTestPosition
 from forward_tester.data_client import ForwardTestDataClient
 from forward_tester.models.strategy_6 import Strategy6Model
+from forward_tester.models.option_buying import OptionBuyingModel
+from forward_tester.telemetry import TickPnLTelemetryStreamer
+from forward_tester.broker_gateway import UpstoxBrokerGateway
 
 logger = logging.getLogger("MultiModelEngine")
 
 
 class MultiModelEngine:
     """
-    Live Execution & Forward Testing Engine for Strategy 6 (Volatility-Adaptive Regime Engine).
+    Model V8 Barbell Portfolio Live Execution & Forward Testing Engine:
+    - Tranche 1: Strategy 6 (Model V6.6 Short-Volatility Theta Engine with Safe Wing Harvesting & Reversal Bounding)
+    - Tranche 2: Volatility Option Buying (Long Convexity / Momentum Breakouts, Strike <= 155, Dynamic Risk Sizing)
+    - Strict Candle Close Execution: SL/TGT evaluated strictly on 1m and 5m candle closes.
+    - Institutional Broker Gateway: Transmits live orders to Upstox at scheduled times.
+      Even if the broker account has zero margin, orders are dispatched, margin rejections
+      are handled gracefully, and continuous forward testing tracking persists.
+    - Model 07 is retired and decommissioned per Model V8 Barbell Portfolio standard.
     """
-    def __init__(self, config: Optional[MultiModelConfig] = None, dry_run: bool = False):
+    def __init__(self, config: Optional[MultiModelConfig] = None, dry_run: bool = False, broker_gateway: Optional[UpstoxBrokerGateway] = None):
         self.config = config or MultiModelConfig()
         self.dry_run = dry_run
         self.data_client = ForwardTestDataClient()
 
-        # Active Strategy Engine: Strategy 6
+        # Institutional-grade Upstox Broker Gateway for Live Order Transmission
+        self.broker_gateway = broker_gateway
+        if self.broker_gateway is None and not self.dry_run:
+            try:
+                self.broker_gateway = UpstoxBrokerGateway()
+                logger.info("⚡ UpstoxBrokerGateway initialized for live order transmission.")
+            except Exception as e:
+                logger.warning(f"⚠️ UpstoxBrokerGateway initialization deferred: {e}")
+                self.broker_gateway = None
+
+        # Active Strategy Engine 1: Model V6.6 (Strategy 6 Volatility Selling)
         self.strategy6 = Strategy6Model(data_client=self.data_client, config=self.config)
 
-        # Active Strategy Engine: Model 07 (Pure Nifty OTM VRP Harvesting)
-        from forward_tester.models.model_07 import Model07Strategy
-        self.model07 = Model07Strategy(
-            lots=self.config.model_07.lots if hasattr(self.config, "model_07") else 1,
-            margin_per_lot=self.config.model_07.margin_per_lot if hasattr(self.config, "model_07") else 250000.0,
-            otm_offset=self.config.model_07.otm_offset if hasattr(self.config, "model_07") else 100.0,
-            friction_pt=self.config.model_07.friction_pts if hasattr(self.config, "model_07") else 1.25
-        )
+        # Active Strategy Engine 2: Model V8 Volatility Option Buying (<= 155 premium, dynamic risk sizing)
+        self.option_buying = OptionBuyingModel(data_client=self.data_client, config=self.config)
+
+        # Model 07 retired
+        self.model07 = None
+
+        # Tick-by-tick ClickHouse PnL telemetry streamer for Grafana
+        self.telemetry = TickPnLTelemetryStreamer(enabled=True)
 
         self.log_file = os.path.join(os.path.dirname(__file__), "dual_model_trades.csv")
         self.current_date = date.today().strftime("%Y-%m-%d")
@@ -55,23 +75,23 @@ class MultiModelEngine:
         """Initializes registered strategy models for the trading session."""
         self.current_date = trade_date
         self.strategy6.init_trading_day(trade_date)
-        if hasattr(self, "model07") and self.model07:
-            self.model07.init_trading_day(trade_date)
+        if hasattr(self, "option_buying") and self.option_buying:
+            self.option_buying.init_trading_day(trade_date)
 
     @property
     def active_positions(self) -> List[ForwardTestPosition]:
-        """Aggregates active positions from Strategy 6 and Model 07."""
+        """Aggregates active positions from Strategy 6 and Option Buying."""
         positions = list(self.strategy6.active_positions)
-        if hasattr(self, "model07") and self.model07:
-            positions.extend(self.model07.active_positions)
+        if hasattr(self, "option_buying") and self.option_buying:
+            positions.extend(self.option_buying.active_positions)
         return positions
 
     @property
     def closed_positions(self) -> List[ForwardTestPosition]:
-        """Aggregates closed positions from Strategy 6 and Model 07."""
+        """Aggregates closed positions from Strategy 6 and Option Buying."""
         positions = list(self.strategy6.closed_positions)
-        if hasattr(self, "model07") and self.model07:
-            positions.extend(self.model07.closed_positions)
+        if hasattr(self, "option_buying") and self.option_buying:
+            positions.extend(self.option_buying.closed_positions)
         return positions
 
     def load_saved_positions(self):
@@ -87,7 +107,11 @@ class MultiModelEngine:
 
             for _, row in df_today.iterrows():
                 model_id = str(row["model_id"])
-                if model_id != "STRATEGY_6":
+                if model_id == "STRATEGY_6":
+                    target_model = self.strategy6
+                elif model_id == "OPTION_BUYING":
+                    target_model = self.option_buying
+                else:
                     continue
 
                 und = str(row["underlying"])
@@ -126,20 +150,91 @@ class MultiModelEngine:
                     status=str(row["status"]),
                     exit_price=float(row["exit_price"]) if pd.notnull(row.get("exit_price")) and float(row["exit_price"]) > 0 else None,
                     pnl=float(row.get("pnl", 0.0)),
-                    direction=str(row.get("direction", "")),
+                    direction=str(row.get("direction", "BUY" if model_id == "OPTION_BUYING" else "")),
                     spot_entry_price=float(row.get("spot_entry_price", 0.0)),
                     spot_sl_price=float(row.get("spot_sl_price", 0.0)),
-                    spot_tp_price=float(row.get("spot_tp_price", 0.0))
+                    spot_tp_price=float(row.get("spot_tp_price", 0.0)),
+                    broker_order_id=str(row.get("broker_order_id", "")) if "broker_order_id" in row and pd.notnull(row["broker_order_id"]) else "",
+                    broker_status=str(row.get("broker_status", "")) if "broker_status" in row and pd.notnull(row["broker_status"]) else ""
                 )
 
                 if pos.status == "OPEN":
-                    self.strategy6.active_positions.append(pos)
+                    target_model.active_positions.append(pos)
                 else:
-                    self.strategy6.closed_positions.append(pos)
+                    target_model.closed_positions.append(pos)
 
             print(f"🔄 Recovered {len(self.active_positions)} active and {len(self.closed_positions)} closed positions from {self.log_file}")
         except Exception as e:
             print(f"⚠️ Error recovering positions: {e}")
+
+    def _press_broker_order(
+        self,
+        instrument_token: str,
+        quantity: int,
+        transaction_type: str,
+        tag: str = "STRATEGY_6",
+        position: Optional[ForwardTestPosition] = None,
+        order_type: str = "MARKET",
+        price: float = 0.0
+    ) -> Dict[str, Any]:
+        """
+        Dispatches real orders to the Upstox broker gateway at the exact scheduled time.
+        Even if the account has insufficient margin / zero balance, the order is strictly sent
+        to verify broker connectivity and live order routing.
+        Rejections due to margin shortfall are logged clearly as warnings and tracked in forward testing
+        without interrupting strategy execution, continuous MTM, or PnL telemetry.
+        """
+        if not self.broker_gateway or self.dry_run:
+            if position:
+                position.broker_status = "SIMULATED"
+            return {"is_success": True, "status": "simulated", "order_ids": ["SIM_ORDER"], "is_margin_error": False}
+
+        try:
+            t0 = time.perf_counter_ns()
+            res = self.broker_gateway.place_order_v3(
+                instrument_token=instrument_token,
+                quantity=quantity,
+                transaction_type=transaction_type,
+                product="I",
+                order_type=order_type,
+                price=price,
+                tag=tag
+            )
+            t_el_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+
+            is_success = res.get("is_success", False)
+            is_margin = res.get("is_margin_error", False)
+            err = res.get("error_msg", "")
+            order_ids = res.get("order_ids", [])
+            now_ts_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+            if is_success:
+                logger.info(
+                    f"✅ [BROKER EXEC] Order placed at {now_ts_str} | {instrument_token} {transaction_type} {quantity} qty "
+                    f"(IDs: {order_ids}) in {t_el_ms:.2f}ms"
+                )
+                if position:
+                    position.broker_order_id = res.get("primary_order_id", "")
+                    position.broker_status = "FILLED"
+            elif is_margin:
+                logger.warning(
+                    f"⚠️ [MARGIN ALERT] Upstox order sent at {now_ts_str} | {instrument_token} {transaction_type} {quantity} qty "
+                    f"rejected by broker due to INSUFFICIENT MARGIN: {err}. Forward test position is kept active for continuous MTM, candle-close SL/TGT, and telemetry."
+                )
+                if position:
+                    position.broker_status = "MARGIN_REJECTED"
+            else:
+                logger.warning(
+                    f"⚠️ [BROKER ERROR] Upstox order sent at {now_ts_str} for {instrument_token} returned status {res.get('status_code')}: {err}"
+                )
+                if position:
+                    position.broker_status = f"REJECTED_{res.get('status_code')}"
+            return res
+        except Exception as e:
+            logger.error(f"❌ Exception sending order to broker: {e}")
+            if position:
+                position.broker_status = "ERROR"
+            return {"is_success": False, "error_msg": str(e), "is_margin_error": False}
 
     def precompute_aot_stages(self, hour: int, minute: int, second: int):
         """Dispatches ahead-of-time precomputation stages to eliminate trigger slippage."""
@@ -157,6 +252,16 @@ class MultiModelEngine:
         """Executes Strategy 6 09:18 AM sharp entry (<0.2ms path)."""
         new_pos_s6 = self.strategy6.execute_0918_entry()
         if new_pos_s6:
+            # Strictly send real orders to Upstox broker gateway at 09:18:00 sharp
+            for pos in new_pos_s6:
+                txn = "BUY" if pos.is_buy else "SELL"
+                self._press_broker_order(
+                    instrument_token=pos.symbol,
+                    quantity=pos.total_qty,
+                    transaction_type=txn,
+                    tag="MODEL_V6_6",
+                    position=pos
+                )
             self.log_trade_execution()
             self.send_telegram_entry_broadcast()
         else:
@@ -170,19 +275,137 @@ class MultiModelEngine:
             self._send_telegram(warn_msg)
 
     def update_and_monitor(self):
-        """Performs live price updates and stop-loss monitoring for Strategy 6."""
+        """Performs live price updates and MTM telemetry calculation for active models."""
         now_time_str = datetime.now().strftime("%H:%M")
-        s6_closed = self.strategy6.update_and_monitor(now_time_str)
+        self.strategy6.update_and_monitor(now_time_str)
+        if hasattr(self, "option_buying") and self.option_buying:
+            self.option_buying.update_and_monitor(now_time_str)
+
+        # Stream tick-by-tick PnL to ClickHouse for Grafana
+        if hasattr(self, "telemetry") and self.telemetry:
+            self.telemetry.emit_engine_snapshot(self)
+
+    def on_1m_candle_close(self, current_time_str: Optional[str] = None, candle_closes: Optional[Dict[str, float]] = None):
+        """
+        Executed strictly on 1-minute candle boundaries (XX:XX:00).
+        Strictly evaluates Model V6.6 stop loss and safe wing harvesting (+12 pt roll with 1.75x SL).
+        """
+        now_time_str = current_time_str or datetime.now().strftime("%H:%M")
+        prev_active_s6_ids = {id(p) for p in self.strategy6.active_positions}
+        s6_closed = self.strategy6.on_1m_candle_close(now_time_str, candle_closes)
         if s6_closed:
+            # Send closing orders for stopped-out / harvested legs to Upstox
+            for pos in s6_closed:
+                closing_txn = "SELL" if pos.is_buy else "BUY"
+                self._press_broker_order(
+                    instrument_token=pos.symbol,
+                    quantity=pos.total_qty,
+                    transaction_type=closing_txn,
+                    tag="MODEL_V6_6_EXIT",
+                    position=pos
+                )
+            # Send orders for newly rolled wings created by safe wing harvesting
+            new_wings = [p for p in self.strategy6.active_positions if id(p) not in prev_active_s6_ids]
+            for wing in new_wings:
+                txn = "BUY" if wing.is_buy else "SELL"
+                self._press_broker_order(
+                    instrument_token=wing.symbol,
+                    quantity=wing.total_qty,
+                    transaction_type=txn,
+                    tag="MODEL_V6_6_WING_ROLL",
+                    position=wing
+                )
             self.log_trade_execution()
             self.send_telegram_sl_broadcast(s6_closed)
 
+    def on_5m_candle_close(self, current_time_str: Optional[str] = None, spot_candle_5m: Optional[Dict[str, Any]] = None):
+        """
+        Executed strictly on 5-minute candle boundaries (XX:00, XX:05, XX:10...).
+        Evaluates Option Buying signals, TWAP-cross exits, and gamma wall stops.
+        """
+        now_time_str = current_time_str or datetime.now().strftime("%H:%M")
+        if not spot_candle_5m:
+            spot_candle_5m = self._fetch_latest_5m_spot_candle()
+
+        ob_action = None
+        if hasattr(self, "option_buying") and self.option_buying:
+            prev_active_ob_ids = {id(p) for p in self.option_buying.active_positions}
+            ob_action = self.option_buying.on_5m_candle_close(now_time_str, spot_candle_5m)
+
+            # Send closing orders for exited Option Buying positions
+            closed_ob = [p for p in self.option_buying.closed_positions if id(p) in prev_active_ob_ids]
+            for pos in closed_ob:
+                closing_txn = "SELL" if pos.is_buy else "BUY"
+                self._press_broker_order(
+                    instrument_token=pos.symbol,
+                    quantity=pos.total_qty,
+                    transaction_type=closing_txn,
+                    tag="OPTION_BUYING_EXIT",
+                    position=pos
+                )
+
+            # Send opening orders for new Option Buying positions
+            new_ob = [p for p in self.option_buying.active_positions if id(p) not in prev_active_ob_ids]
+            for pos in new_ob:
+                txn = "BUY" if pos.is_buy else "SELL"
+                self._press_broker_order(
+                    instrument_token=pos.symbol,
+                    quantity=pos.total_qty,
+                    transaction_type=txn,
+                    tag="OPTION_BUYING_ENTRY",
+                    position=pos
+                )
+
+        if ob_action:
+            self.log_trade_execution()
+            self._send_telegram_option_buying_broadcast(ob_action)
+
+    def _fetch_latest_5m_spot_candle(self) -> Dict[str, Any]:
+        """Fetches the latest completed 5m candle for NIFTY from Redis or synthesizes from spot."""
+        candle = self.data_client.get_latest_candle("NSE_INDEX|Nifty 50", "5m")
+        spot_px = self.data_client.get_spot_price("NIFTY")
+        if not candle:
+            candle = {
+                "open": spot_px,
+                "high": spot_px,
+                "low": spot_px,
+                "close": spot_px,
+                "volume": 0.0,
+            }
+
+        # Enrich with current gamma walls & PCR
+        exp = self.option_buying.expiry if hasattr(self, "option_buying") else ""
+        if exp:
+            walls_pcr = self.data_client.get_gamma_walls_and_pcr("NIFTY", exp)
+            candle["call_wall"] = walls_pcr.get("call_wall", 0.0)
+            candle["put_wall"] = walls_pcr.get("put_wall", 0.0)
+            candle["pcr"] = walls_pcr.get("pcr", 1.0)
+        return candle
+
     def execute_eod_squareoff(self):
-        """Executes hard 15:00 EOD square-off for Strategy 6."""
+        """Executes hard 15:00 EOD square-off for Strategy 6 and Option Buying."""
         now_time_str = datetime.now().strftime("%H:%M")
+        all_active_before = list(self.active_positions)
         self.strategy6.execute_eod_squareoff(now_time_str)
+        if hasattr(self, "option_buying") and self.option_buying:
+            self.option_buying.execute_eod_squareoff(now_time_str)
+
+        # Send closing orders for all squared off positions to Upstox
+        for pos in all_active_before:
+            closing_txn = "SELL" if pos.is_buy else "BUY"
+            self._press_broker_order(
+                instrument_token=pos.symbol,
+                quantity=pos.total_qty,
+                transaction_type=closing_txn,
+                tag=f"{pos.model_id}_EOD_EXIT",
+                position=pos
+            )
+
         self.log_trade_execution()
         self.send_telegram_eod_broadcast()
+        if hasattr(self, "telemetry") and self.telemetry:
+            self.telemetry.emit_engine_snapshot(self, force=True)
+            self.telemetry.flush()
 
     def _get_redis_client(self):
         """Helper to safely retrieve redis client if available."""
@@ -194,49 +417,46 @@ class MultiModelEngine:
         return None
 
     def calculate_model_pnl(self, model_id: str = "STRATEGY_6") -> Tuple[float, float, float]:
-        """Calculates (realized_pnl, unrealized_pnl, total_pnl) for Strategy 6 or Model 07."""
-        if model_id in ("STRATEGY_6", "MODEL_06"):
+        """Calculates (realized_pnl, unrealized_pnl, total_pnl) for Strategy 6 or Option Buying."""
+        if model_id in ("STRATEGY_6", "MODEL_06", "MODEL_V6_6"):
             return self.strategy6.get_realized_and_unrealized_pnl()
+        elif model_id in ("OPTION_BUYING", "MODEL_V8_BUYING"):
+            if hasattr(self, "option_buying") and self.option_buying:
+                return self.option_buying.get_realized_and_unrealized_pnl()
         elif model_id in ("MODEL_07", "STRATEGY_7"):
-            redis_client = self._get_redis_client()
-            if redis_client:
-                try:
-                    pnl_hash = redis_client.hgetall("model07:pnl")
-                    if pnl_hash:
-                        return float(pnl_hash.get("realized_pnl", 0.0)), float(pnl_hash.get("unrealized_pnl", 0.0)), float(pnl_hash.get("total_pnl", 0.0))
-                except Exception:
-                    pass
             if hasattr(self, "model07") and self.model07:
                 return self.model07.get_realized_and_unrealized_pnl()
+            return 0.0, 0.0, 0.0
         return 0.0, 0.0, 0.0
 
     def render_dashboard(self):
-        """Renders rich real-time terminal telemetry status dashboard."""
+        """Renders rich real-time terminal telemetry status dashboard for Model V8 Barbell Portfolio."""
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         s6_real, s6_unreal, s6_tot = self.calculate_model_pnl("STRATEGY_6")
         s6_lots = self.config.strategy6.total_lots
 
-        m7_real, m7_unreal, m7_tot = self.calculate_model_pnl("MODEL_07")
-        m7_lots = self.config.model_07.lots if hasattr(self.config, "model_07") else 1
+        ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
+        ob_lots = sum(p.lots for p in self.option_buying.active_positions) if hasattr(self, "option_buying") else 0
 
-        comb_tot = s6_tot + m7_tot
+        comb_tot = s6_tot + ob_tot
 
-        print(f"\n🚀 MULTI-MODEL LIVE FORWARD TESTER | {now_str}")
+        print(f"\n🚀 MODEL V8 MULTI-MODEL LIVE FORWARD TESTER | {now_str}")
         print("=" * 85)
-        print(f"Strategy 6: {self.strategy6.underlying} ({self.strategy6.regime[0]}-{self.strategy6.regime[1]}) | DTE: {self.strategy6.dte}")
-        if hasattr(self, "model07") and self.model07:
-            print(f"Model 07  : NIFTY 50 100pt OTM Strangle | DTE: {self.model07.dte} | Expiry: {self.model07.expiry_date}")
+        print(f"Model V6.6: {self.strategy6.underlying} ({self.strategy6.regime[0]}-{self.strategy6.regime[1]}) | DTE: {self.strategy6.dte}")
+        if hasattr(self, "option_buying") and self.option_buying:
+            print(f"Option Buy: NIFTY (<=155 Dynamic Risk) | DTE: {self.option_buying.dte} | Trades Today: {self.option_buying.day_trade_count}/{self.option_buying.max_trades_per_day}")
         print("-" * 85)
-        print(f"📊 MODEL 06 [STRATEGY_6] ({s6_lots} Lots) : ₹{s6_tot:+,.2f} (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})")
-        print(f"📊 MODEL 07 [VRP HARVEST] ({m7_lots} Lots) : ₹{m7_tot:+,.2f} (Realized: ₹{m7_real:+,.2f} | Unrealized: ₹{m7_unreal:+,.2f})")
-        print(f"💰 COMBINED TOTAL PORTFOLIO PnL   : ₹{comb_tot:+,.2f}")
+        print(f"📊 MODEL V6.6 [STRATEGY_6] ({s6_lots} Lots) : ₹{s6_tot:+,.2f} (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})")
+        print(f"📊 MODEL V8 [OPTION_BUYING] ({ob_lots} Lots) : ₹{ob_tot:+,.2f} (Realized: ₹{ob_real:+,.2f} | Unrealized: ₹{ob_unreal:+,.2f})")
+        print(f"💰 COMBINED MODEL V8 BARBELL PnL : ₹{comb_tot:+,.2f}")
         print("-" * 85)
         print("ACTIVE POSITIONS:")
         if not self.active_positions:
             print("  (No open trading legs)")
         else:
             for p in self.active_positions:
-                tag = f"[{p.model_id:<11} | {p.leg_type:<10} {p.option_type}]"
+                dir_tag = "BUY" if p.is_buy else "SELL"
+                tag = f"[{p.model_id:<13} | {p.leg_type:<14} {dir_tag} {p.option_type}]"
                 print(f"  • {tag} Strike {p.strike} ({p.lots} Lots / {p.total_qty} Qty) | Entry: ₹{p.entry_price:.2f} | Cur: ₹{p.current_price:.2f} | PnL: ₹{p.pnl:+,.2f}")
         print("=" * 85)
 
@@ -266,14 +486,12 @@ class MultiModelEngine:
         s6_lots = self.config.strategy6.total_lots
 
         msg = (
-            f"🌅 <b>FORWARD TESTER [STRATEGY 6 ACTIVE]</b>\n"
+            f"🌅 <b>FORWARD TESTER [MODEL V8 BARBELL ACTIVE]</b>\n"
             f"📅 Date: <b>{self.current_date}</b>\n"
-            f"• Strategy: <b>STRATEGY 6</b> ({s6_lots} Lots)\n"
-            f"• Selected Underlying: <b>{und}</b>\n"
-            f"• Expiry Date: <b>{exp}</b> (DTE: <b>{dte}</b>)\n"
-            f"• Micro-Regime: <b>{regime}</b>\n"
-            f"• Morning Jump Detected: <b>{self.strategy6.morning_active}</b> (Max Abs Ret: {self.strategy6.max_abs_ret:.5f})\n"
-            f"• Sizing: <b>Primary {self.strategy6.p_lots} Lots / Secondary {self.strategy6.s_lots} Lots</b>\n"
+            f"• Strategy: <b>MODEL V6.6 THETA SELLER</b> ({s6_lots} Lots)\n"
+            f"• Selected Underlying: <b>{und}</b> | Expiry: <b>{exp}</b> (DTE: <b>{dte}</b>)\n"
+            f"• Micro-Regime: <b>{regime}</b> | Morning Jump: <b>{self.strategy6.morning_active}</b>\n"
+            f"• Option Buying Engine: <b>ENABLED (Front Weekly NIFTY <=155)</b>\n"
             f"• Status: <b>Standing by for 09:18:00 entry...</b>"
         )
         self._send_telegram(msg)
@@ -301,10 +519,23 @@ class MultiModelEngine:
             )
         self._send_telegram("\n".join(lines))
 
+    def _send_telegram_option_buying_broadcast(self, action_dict: Dict[str, Any]):
+        """Sends rich Telegram alert when Option Buying entry executes."""
+        msg = (
+            f"🎯 <b>MODEL V8 OPTION BUYING ENTRY</b>\n"
+            f"📅 Date: <b>{self.current_date}</b>\n"
+            f"• Action: <b>BUY {action_dict.get('option_type')} {action_dict.get('strike')}</b>\n"
+            f"• Premium: <b>₹{action_dict.get('entry_price', 0.0):.2f}</b>\n"
+            f"• Lots: <b>{action_dict.get('lots')} Lots</b> (Dynamic Sized)\n"
+            f"• Signal Engine: <b>{action_dict.get('engine')}</b>\n"
+            f"• Exit: <b>5m Candle Close TWAP Cross / Wall SL / 15:00 EOD</b>"
+        )
+        self._send_telegram(msg)
+
     def send_telegram_sl_broadcast(self, sl_positions: List[ForwardTestPosition]):
         """Sends Telegram notification when SL / TP is hit."""
         for p in sl_positions:
-            tag = "🚨 STOP-LOSS HIT" if "SL" in p.status else "🎯 TAKE-PROFIT HIT"
+            tag = "🚨 STOP-LOSS HIT" if "SL" in p.status else ("🛡️ WING HARVESTED" if "WING" in p.status else "🎯 TAKE-PROFIT HIT")
             msg = (
                 f"{tag}: <b>[{p.model_id}] {p.underlying} {p.strike} {p.option_type}</b>\n"
                 f"• Entry: ₹{p.entry_price:.2f} ➔ Exit: ₹{p.exit_price:.2f}\n"
@@ -320,52 +551,31 @@ class MultiModelEngine:
         s6_real, s6_unreal, s6_tot = self.calculate_model_pnl("STRATEGY_6")
         s6_lots = self.config.strategy6.total_lots
 
-        m7_real, m7_unreal, m7_tot = self.calculate_model_pnl("MODEL_07")
-        m7_lots = self.config.model_07.lots if hasattr(self.config, "model_07") else 1
+        ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
+        ob_lots = sum(p.lots for p in self.option_buying.active_positions) if hasattr(self, "option_buying") else 0
 
-        # Fetch detailed Model 07 state from Redis if available
-        m7_state = None
-        redis_client = self._get_redis_client()
-        if redis_client:
-            try:
-                raw_m7 = redis_client.get("model07:portfolio:state")
-                if raw_m7:
-                    m7_state = json.loads(raw_m7)
-            except Exception:
-                pass
-
-        comb_tot = s6_tot + m7_tot
+        comb_tot = s6_tot + ob_tot
         now_str = datetime.now().strftime('%H:%M:%S')
 
         lines = [
-            f"🚀 <b>ULLTR LIVE MULTI-MODEL TELEMETRY</b>",
+            f"🚀 <b>MODEL V8 BARBELL LIVE TELEMETRY</b>",
             f"📅 Date: <b>{self.current_date}</b> | Time: <b>{now_str} IST</b>",
             f"💰 <b>TOTAL PORTFOLIO PnL: ₹{comb_tot:+,.2f}</b>",
             "─────────────────────────────",
-            f"🔹 <b>MODEL 06 [STRATEGY 6] ({s6_lots} Lots)</b>",
+            f"🔹 <b>MODEL V6.6 [STRATEGY 6] ({s6_lots} Lots)</b>",
             f"• Net PnL: <b>₹{s6_tot:+,.2f}</b> (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})",
-            "<b>Open Legs:</b>"
+            f"🔹 <b>MODEL V8 [OPTION BUYING] ({ob_lots} Lots)</b>",
+            f"• Net PnL: <b>₹{ob_tot:+,.2f}</b> (Realized: ₹{ob_real:+,.2f} | Unrealized: ₹{ob_unreal:+,.2f})",
+            "─────────────────────────────",
+            "<b>Open Positions:</b>"
         ]
         if self.active_positions:
             for p in self.active_positions:
                 lines.append(
-                    f"  • {p.underlying} {p.strike:.0f} {p.option_type}: Cur ₹{p.current_price:.2f} (Entry ₹{p.entry_price:.2f}) | PnL: <b>₹{p.pnl:+,.2f}</b>"
+                    f"  • [{p.model_id[:6]}] {p.underlying} {p.strike:.0f} {p.option_type}: Cur ₹{p.current_price:.2f} (Entry ₹{p.entry_price:.2f}) | PnL: <b>₹{p.pnl:+,.2f}</b>"
                 )
         else:
             lines.append("  • (No active positions)")
-
-        lines.append("─────────────────────────────")
-        lines.append(f"🔹 <b>MODEL 07 [VRP HARVEST] ({m7_lots} Lots)</b>")
-        lines.append(f"• Net PnL: <b>₹{m7_tot:+,.2f}</b> (Realized: ₹{m7_real:+,.2f} | Unrealized: ₹{m7_unreal:+,.2f})")
-        if m7_state and m7_state.get("active_tranche"):
-            at = m7_state["active_tranche"]
-            lbl = at.get("tranche_label", f"T{at.get('tranche_id', 1)}")
-            lines.append(f"• Active Tranche: <b>{lbl}</b> ({at.get('entry_time')} ➔ {at.get('exit_time')} IST)")
-            lines.append(f"  - Sold CE: {float(at.get('ce_strike', 0)):.0f} CE @ ₹{float(at.get('ce_entry_px', 0)):.2f} (Cur: ₹{float(at.get('ce_cur_px', 0)):.2f})")
-            lines.append(f"  - Sold PE: {float(at.get('pe_strike', 0)):.0f} PE @ ₹{float(at.get('pe_entry_px', 0)):.2f} (Cur: ₹{float(at.get('pe_cur_px', 0)):.2f})")
-            lines.append(f"  - Tranche MTM: <b>{float(at.get('net_points', 0)):+5.2f} pts</b> (₹{float(at.get('unrealized_pnl', 0)):+,.2f})")
-        else:
-            lines.append(f"• Active Tranche: <i>None (Standby for next scheduled 60-min window)</i>")
 
         self._send_telegram("\n".join(lines))
 
@@ -376,7 +586,7 @@ class MultiModelEngine:
             f"💓 <b>FORWARD TESTER HEARTBEAT | {now_time}</b>\n"
             f"• Date: <b>{self.current_date}</b>\n"
             f"• State: <b>DAEMON ACTIVE & HEALTHY</b>\n"
-            f"• Open Positions: <b>0</b>\n"
+            f"• Open Positions: <b>{len(self.active_positions)}</b>\n"
             f"• Redis Connection: <b>OK</b>"
         )
         self._send_telegram(msg)
@@ -384,17 +594,22 @@ class MultiModelEngine:
     def send_telegram_eod_broadcast(self):
         """Sends comprehensive 15:00 EOD performance recap."""
         s6_real, s6_unreal, s6_tot = self.calculate_model_pnl("STRATEGY_6")
+        ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
+        comb_tot = s6_tot + ob_tot
+
         lines = [
-            f"🏁 <b>STRATEGY 6 [15:00:00 EOD SQUAREOFF COMPLETE]</b>",
-            f"📅 Date: <b>{self.current_date}</b> | Instrument: <b>{self.strategy6.underlying}</b>",
-            f"• Total Daily Net PnL: <b>₹{s6_tot:+,.2f}</b>",
+            f"🏁 <b>MODEL V8 BARBELL [15:00:00 EOD SQUAREOFF COMPLETE]</b>",
+            f"📅 Date: <b>{self.current_date}</b>",
+            f"💰 <b>TOTAL BARBELL NET PnL: ₹{comb_tot:+,.2f}</b>",
+            f"• Model V6.6 Theta PnL: <b>₹{s6_tot:+,.2f}</b>",
+            f"• Option Buying Convexity PnL: <b>₹{ob_tot:+,.2f}</b>",
             "",
             "<b>CLOSED POSITIONS:</b>"
         ]
-        for p in self.strategy6.closed_positions:
+        for p in self.closed_positions:
             tag = "✅ WIN" if p.pnl >= 0 else "❌ LOSS"
             lines.append(
-                f"  • {tag} [{p.leg_type} {p.option_type} {p.strike}]: Entry ₹{p.entry_price:.2f} ➔ Exit ₹{p.exit_price:.2f} | PnL: <b>₹{p.pnl:+,.2f}</b> ({p.status})"
+                f"  • {tag} [{p.model_id[:6]} | {p.option_type} {p.strike}]: Entry ₹{p.entry_price:.2f} ➔ Exit ₹{p.exit_price:.2f} | PnL: <b>₹{p.pnl:+,.2f}</b> ({p.status})"
             )
         self._send_telegram("\n".join(lines))
 
@@ -424,7 +639,9 @@ class MultiModelEngine:
                     "direction": p.direction,
                     "spot_entry_price": p.spot_entry_price,
                     "spot_sl_price": p.spot_sl_price,
-                    "spot_tp_price": p.spot_tp_price
+                    "spot_tp_price": p.spot_tp_price,
+                    "broker_order_id": getattr(p, "broker_order_id", ""),
+                    "broker_status": getattr(p, "broker_status", "")
                 })
             df_today = pd.DataFrame(records)
 
@@ -445,46 +662,73 @@ class MultiModelEngine:
             daily_path = os.path.join(daily_dir, f"trades_{self.current_date}.csv")
             df_today.to_csv(daily_path, index=False)
 
+            # Sync trades to ClickHouse default.strategy_trades for Grafana
+            if hasattr(self, "telemetry") and self.telemetry:
+                for p in self.active_positions + self.closed_positions:
+                    self.telemetry.sync_trade_to_clickhouse(p)
+
             self.log_daily_summary()
         except Exception as e:
             print(f"⚠️ Error logging trades: {e}")
 
     def log_daily_summary(self):
-        """Maintains a permanent daily summary ledger for backtest comparison."""
+        """Maintains a permanent daily summary ledger for backtest comparison across both models."""
         try:
             summary_file = os.path.join(os.path.dirname(self.log_file), "daily_summary.csv")
+            rows = []
+
+            # 1. Model V6.6
             s6_real, s6_unreal, s6_tot = self.calculate_model_pnl("STRATEGY_6")
-            s6_lots = self.config.strategy6.total_lots
-
-            wins = sum(1 for p in self.strategy6.closed_positions if p.pnl > 0)
-            losses = sum(1 for p in self.strategy6.closed_positions if p.pnl < 0)
-
-            today_row = {
+            s6_wins = sum(1 for p in self.strategy6.closed_positions if p.pnl > 0)
+            s6_losses = sum(1 for p in self.strategy6.closed_positions if p.pnl < 0)
+            rows.append({
                 "date": self.current_date,
                 "model_id": "STRATEGY_6",
                 "underlying": self.strategy6.underlying,
                 "expiry": self.strategy6.expiry,
                 "dte": self.strategy6.dte,
                 "regime": f"{self.strategy6.regime[0]}-{self.strategy6.regime[1]}",
-                "lots": s6_lots,
+                "lots": self.config.strategy6.total_lots,
                 "trades_count": len(self.strategy6.active_positions) + len(self.strategy6.closed_positions),
-                "wins": wins,
-                "losses": losses,
+                "wins": s6_wins,
+                "losses": s6_losses,
                 "realized_pnl": s6_real,
                 "unrealized_pnl": s6_unreal,
                 "total_pnl": s6_tot
-            }
-            df_row = pd.DataFrame([today_row])
+            })
+
+            # 2. Option Buying
+            if hasattr(self, "option_buying") and self.option_buying:
+                ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
+                ob_wins = sum(1 for p in self.option_buying.closed_positions if p.pnl > 0)
+                ob_losses = sum(1 for p in self.option_buying.closed_positions if p.pnl < 0)
+                rows.append({
+                    "date": self.current_date,
+                    "model_id": "OPTION_BUYING",
+                    "underlying": self.option_buying.underlying,
+                    "expiry": self.option_buying.expiry,
+                    "dte": self.option_buying.dte,
+                    "regime": "DYNAMIC_RISK",
+                    "lots": sum(p.lots for p in self.option_buying.active_positions + self.option_buying.closed_positions),
+                    "trades_count": len(self.option_buying.active_positions) + len(self.option_buying.closed_positions),
+                    "wins": ob_wins,
+                    "losses": ob_losses,
+                    "realized_pnl": ob_real,
+                    "unrealized_pnl": ob_unreal,
+                    "total_pnl": ob_tot
+                })
+
+            df_rows = pd.DataFrame(rows)
 
             if os.path.exists(summary_file):
                 try:
                     df_prev = pd.read_csv(summary_file)
                     df_hist = df_prev[df_prev["date"] != self.current_date]
-                    df_out = pd.concat([df_hist, df_row], ignore_index=True)
+                    df_out = pd.concat([df_hist, df_rows], ignore_index=True)
                 except Exception:
-                    df_out = df_row
+                    df_out = df_rows
             else:
-                df_out = df_row
+                df_out = df_rows
 
             df_out.to_csv(summary_file, index=False)
         except Exception as e:

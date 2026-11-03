@@ -49,11 +49,20 @@ class Strategy6Model(BaseTradingModel):
         self.cached_df_opts: Optional[pd.DataFrame] = None
         self.cached_df_opts_ts: float = 0.0
 
+        # Model V6.6 Parameters
+        self.safe_wing_roll_enabled: bool = getattr(self.config, "safe_wing_roll_enabled", True)
+        self.safe_wing_target_premium: float = getattr(self.config, "safe_wing_target_premium", 12.0)
+        self.safe_wing_sl_mult: float = getattr(self.config, "safe_wing_sl_mult", 1.75)
+        self.safe_wing_roll_cutoff_time: str = getattr(self.config, "safe_wing_roll_cutoff_time", "14:15")
+        self.sl_on_candle_close_only: bool = getattr(self.config, "sl_on_candle_close_only", True)
+        self.safe_wing_rolled: bool = False
+
     def init_trading_day(self, trade_date: str) -> None:
         """Determines target asset by DTE comparison, calculates RV5 regime and morning jump."""
         self.active_positions.clear()
         self.closed_positions.clear()
         self.entry_executed = False
+        self.safe_wing_rolled = False
         try:
             self.current_date = datetime.strptime(trade_date, "%Y-%m-%d").date()
         except Exception:
@@ -104,12 +113,13 @@ class Strategy6Model(BaseTradingModel):
     def _compute_micro_regime(self, underlying: str) -> Tuple[str, str]:
         """Calculates 5-day RV5 + 5-day slope micro-regime from Redis/ClickHouse candle cache."""
         spot_sym = "BSE_INDEX|SENSEX" if underlying == "SENSEX" else "NSE_INDEX|Nifty 50"
+        today_str = str(getattr(self, "current_date", None) or date.today())
         c_keys = self.data_client.client.r.keys(f"md:candle:{spot_sym}:1d:*")
         daily_bars = []
         if c_keys:
             for k in c_keys:
                 d_str = k.split(":")[-1]
-                if d_str == "1970-01-01" or len(d_str) != 10:
+                if d_str == "1970-01-01" or len(d_str) != 10 or d_str >= today_str:
                     continue
                 try:
                     px = float(self.data_client.client.r.hget(k, "close"))
@@ -122,7 +132,7 @@ class Strategy6Model(BaseTradingModel):
         closes = [x[1] for x in daily_bars]
 
         if len(closes) < 10 and not type(self.data_client).__name__.startswith("Empty"):
-            # Rehydrate daily bars from ClickHouse Cloud into Redis
+            # Rehydrate daily bars from ClickHouse Cloud into Redis (strictly prior completed days)
             try:
                 import clickhouse_connect
                 ch_client = clickhouse_connect.get_client(
@@ -138,7 +148,7 @@ class Strategy6Model(BaseTradingModel):
                     argMax(ltp, timestamp) AS close,
                     sum(volume) AS volume
                 FROM market_ticks
-                WHERE symbol = '{spot_sym}'
+                WHERE symbol = '{spot_sym}' AND toDate(timestamp) < '{today_str}'
                 GROUP BY dt
                 ORDER BY dt DESC
                 LIMIT 20
@@ -181,8 +191,8 @@ class Strategy6Model(BaseTradingModel):
 
         rv5 = float(rv5_window[-1])
         slope = compute_rv_slope(rv5_window[-5:])
-        p33 = getattr(self.config, "rv5_p33", 0.14)
-        p67 = getattr(self.config, "rv5_p67", 0.18)
+        p33 = getattr(self.config, "rv5_p33", 1.61)
+        p67 = getattr(self.config, "rv5_p67", 2.35)
         return classify_micro_regime(rv5, slope, p33=p33, p67=p67)
 
     def _detect_morning_jump(self, underlying: str) -> Tuple[bool, float]:
@@ -394,22 +404,127 @@ class Strategy6Model(BaseTradingModel):
         """Strategy 6 enters at 09:18 AM; no additional 5m boundary entries."""
         return None
 
-    def update_and_monitor(self, current_time_str: str) -> List[ForwardTestPosition]:
-        """Monitors option prices for SL breach (sl_price) or 80% decay Take-Profit."""
-        closed_this_tick = []
+    def on_1m_candle_close(self, current_time_str: str, candle_closes: Optional[Dict[str, float]] = None) -> List[ForwardTestPosition]:
+        """
+        Model V6.6: Strictly evaluates stop loss on 1-minute candle close.
+        Intra-candle ticks only update MTM telemetry, never trigger SL.
+        When SL is hit before 14:15 IST, triggers Safe Wing Harvesting (+12 pt roll with 1.75x SL).
+        """
+        candle_closes = candle_closes or {}
+        closed_this_bar = []
+        sl_hit_legs = []
+
         for pos in list(self.active_positions):
+            # 1. Determine confirmed 1m candle close price
+            close_px = candle_closes.get(pos.symbol)
+            if close_px is None or close_px <= 0:
+                latest_c = self.data_client.get_latest_candle(pos.symbol, "1m") if hasattr(self.data_client, "get_latest_candle") else None
+                if latest_c and latest_c.get("close", 0.0) > 0:
+                    close_px = float(latest_c["close"])
+                else:
+                    quote = self.data_client.get_option_quote(pos.symbol) if hasattr(self.data_client, "get_option_quote") else {}
+                    close_px = float(quote.get("ltp") or pos.current_price)
+
+            if close_px <= 0:
+                close_px = pos.current_price
+
+            # 2. Strictly evaluate SL / Take-Profit on confirmed candle close
+            triggered, reason = pos.check_candle_close(close_px, current_time_str)
+            if triggered:
+                self.active_positions.remove(pos)
+                self.closed_positions.append(pos)
+                closed_this_bar.append(pos)
+                if "SL" in reason:
+                    sl_hit_legs.append(pos)
+
+        # 3. Model V6.6 Safe Wing Harvesting
+        # If an SL was hit before 14:15 IST and safe wing has not yet rolled:
+        if sl_hit_legs and self.safe_wing_roll_enabled and not self.safe_wing_rolled:
+            if current_time_str < self.safe_wing_roll_cutoff_time:
+                harvested = self._execute_safe_wing_harvesting(sl_hit_legs, current_time_str)
+                closed_this_bar.extend(harvested)
+
+        return closed_this_bar
+
+    def _execute_safe_wing_harvesting(self, sl_hit_legs: List[ForwardTestPosition], current_time_str: str) -> List[ForwardTestPosition]:
+        """
+        Model V6.6 Safe Wing Harvesting:
+        Closes unthreatened surviving wing and rolls to a safe ~12 pt strike with 1.75x SL.
+        """
+        breached_types = {leg.option_type for leg in sl_hit_legs}
+        surviving_type = "PE" if "CE" in breached_types and "PE" not in breached_types else ("CE" if "PE" in breached_types and "CE" not in breached_types else None)
+        
+        if not surviving_type:
+            # Reversal / both legs stopped out - no roll
+            return []
+
+        surviving_legs = [p for p in list(self.active_positions) if p.option_type == surviving_type and p.leg_type != "ROLLED_WING"]
+        if not surviving_legs:
+            return []
+
+        total_lots = sum(p.lots for p in surviving_legs)
+        lot_size = surviving_legs[0].lot_size
+        harvested_legs = []
+
+        # Harvest existing unthreatened wings
+        for p in surviving_legs:
+            p.status = "WING_HARVESTED"
+            p.exit_price = p.current_price
+            p.exit_time = current_time_str
+            p.pnl = p._calc_pnl(p.exit_price)
+            if p in self.active_positions:
+                self.active_positions.remove(p)
+            self.closed_positions.append(p)
+            harvested_legs.append(p)
+
+        # Query option closest to 12 pt premium
+        roll_opt = self.data_client.find_option_closest_to_premium(
+            underlying=self.underlying,
+            expiry=self.expiry,
+            option_type=surviving_type,
+            target_premium=self.safe_wing_target_premium
+        )
+
+        if roll_opt and roll_opt.get("ltp", 0) > 0:
+            roll_px = float(roll_opt["ltp"])
+            new_wing = ForwardTestPosition(
+                model_id=self.model_id,
+                underlying=self.underlying,
+                expiry_date=self.expiry,
+                symbol=str(roll_opt["symbol"]),
+                strike=float(roll_opt["strike"]),
+                option_type=surviving_type,
+                leg_type="ROLLED_WING",
+                target_delta=float(roll_opt.get("delta", 0.05)),
+                entry_price=roll_px,
+                current_price=roll_px,
+                lots=total_lots,
+                lot_size=lot_size,
+                sl_mult=self.safe_wing_sl_mult,
+                sl_price=roll_px * self.safe_wing_sl_mult,
+                delta=float(roll_opt.get("delta", 0.05)),
+                status="OPEN"
+            )
+            self.active_positions.append(new_wing)
+            self.safe_wing_rolled = True
+            logger.info(
+                f"🛡️ Safe Wing Harvested: Rolled {surviving_type} to Strike {new_wing.strike} "
+                f"@ ₹{roll_px:.2f} ({total_lots} lots, SL: ₹{new_wing.sl_price:.2f} [1.75x])"
+            )
+
+        return harvested_legs
+
+    def update_and_monitor(self, current_time_str: str) -> List[ForwardTestPosition]:
+        """
+        Monitors option prices and updates live MTM.
+        Strictly does NOT trigger exits on tick updates (evaluated strictly on 1m candle close).
+        """
+        for pos in self.active_positions:
             cur_px = self.data_client.get_option_ltp(pos.symbol) if hasattr(self.data_client, "get_option_ltp") else 0.0
             if cur_px <= 0:
                 cur_px = pos.current_price
-
-            triggered, reason = pos.update_price(cur_px)
-            if triggered:
-                pos.exit_time = current_time_str
-                self.active_positions.remove(pos)
-                self.closed_positions.append(pos)
-                closed_this_tick.append(pos)
-
-        return closed_this_tick
+            pos.update_price(cur_px)
+        return []
 
     def execute_eod_squareoff(self, exit_time_str: str = "15:00") -> List[ForwardTestPosition]:
         """EOD market squareoff for all open legs. Uses _calc_pnl() for direction-aware PnL."""

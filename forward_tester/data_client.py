@@ -82,18 +82,17 @@ class ForwardTestDataClient:
         """Get quotes around ATM strike for the given expiry."""
         return self.client.get_nearby_chain(underlying=underlying, expiry=expiry, count=count)
 
-    def find_option_closest_to_premium(self, underlying: str, expiry: str, option_type: str, target_premium: float) -> dict:
+    def find_option_closest_to_premium(self, underlying: str, expiry: str, option_type: str, target_premium: float, max_premium: Optional[float] = None) -> Optional[dict]:
         """
         Scans the option chain for the expiry and returns the option
         whose LTP (or close if LTP is missing) is closest to the target premium.
+        If max_premium is provided, prioritizes options with premium <= max_premium.
         """
-        chain = self.get_option_chain_quotes(underlying, expiry, count=15)
+        chain = self.get_option_chain_quotes(underlying, expiry, count=25)
         if "strikes" not in chain or not chain["strikes"]:
             return None
             
-        best_option = None
-        min_diff = float("inf")
-        
+        candidates = []
         for strike, leg_pair in chain["strikes"].items():
             leg = leg_pair.get(option_type.upper())
             if not leg or "error" in leg or not isinstance(leg, dict):
@@ -115,20 +114,82 @@ class ForwardTestDataClient:
                     pass
                 
             if ltp is not None and ltp > 0:
-                diff = abs(ltp - target_premium)
-                if diff < min_diff:
-                    min_diff = diff
-                    best_option = {
-                        "symbol": leg.get("symbol"),
-                        "strike": strike,
-                        "option_type": option_type.upper(),
-                        "ltp": ltp,
-                        "delta": leg.get("option_greeks", {}).get("delta", 0.0) if leg.get("option_greeks") else 0.0,
-                        "theta": leg.get("option_greeks", {}).get("theta", 0.0) if leg.get("option_greeks") else 0.0,
-                        "gamma": leg.get("option_greeks", {}).get("gamma", 0.0) if leg.get("option_greeks") else 0.0,
+                candidates.append({
+                    "symbol": leg.get("symbol"),
+                    "strike": float(strike),
+                    "option_type": option_type.upper(),
+                    "ltp": float(ltp),
+                    "delta": leg.get("option_greeks", {}).get("delta", 0.0) if leg.get("option_greeks") else 0.0,
+                    "theta": leg.get("option_greeks", {}).get("theta", 0.0) if leg.get("option_greeks") else 0.0,
+                    "gamma": leg.get("option_greeks", {}).get("gamma", 0.0) if leg.get("option_greeks") else 0.0,
+                })
+                
+        if not candidates:
+            return None
+
+        if max_premium is not None:
+            under_max = [c for c in candidates if c["ltp"] <= max_premium]
+            if under_max:
+                # Closest to target_premium (or highest <= max_premium)
+                return min(under_max, key=lambda c: abs(c["ltp"] - target_premium))
+
+        return min(candidates, key=lambda c: abs(c["ltp"] - target_premium))
+
+    def get_latest_candle(self, symbol: str, timeframe: str = "1m") -> Optional[Dict[str, float]]:
+        """Fetches the most recent completed candle for the symbol from Redis."""
+        try:
+            z_key = f"md:candles:{symbol}:{timeframe}"
+            recent_ts = self.client.r.zrange(z_key, -1, -1)
+            if recent_ts:
+                ts = recent_ts[0]
+                c_data = self.client.r.hgetall(f"md:candle:{symbol}:{timeframe}:{ts}")
+                if c_data:
+                    return {
+                        "timestamp": int(ts),
+                        "open": float(c_data.get("open", 0.0)),
+                        "high": float(c_data.get("high", 0.0)),
+                        "low": float(c_data.get("low", 0.0)),
+                        "close": float(c_data.get("close", 0.0)),
+                        "volume": float(c_data.get("volume", 0.0)),
                     }
-                    
-        return best_option
+        except Exception:
+            pass
+        return None
+
+    def get_gamma_walls_and_pcr(self, underlying: str, expiry: str) -> Dict[str, float]:
+        """Calculates Call Wall (max CE OI), Put Wall (max PE OI), and PCR from option chain."""
+        chain = self.get_option_chain_quotes(underlying, expiry, count=30)
+        if "strikes" not in chain or not chain["strikes"]:
+            return {"call_wall": 0.0, "put_wall": 0.0, "pcr": 1.0}
+        
+        max_ce_oi = -1.0
+        max_pe_oi = -1.0
+        call_wall = 0.0
+        put_wall = 0.0
+        total_ce_oi = 0.0
+        total_pe_oi = 0.0
+
+        for strike_str, pair in chain["strikes"].items():
+            stk = float(strike_str)
+            ce = pair.get("CE", {}) if isinstance(pair, dict) else {}
+            pe = pair.get("PE", {}) if isinstance(pair, dict) else {}
+
+            ce_oi = float(ce.get("oi") or 0.0)
+            pe_oi = float(pe.get("oi") or 0.0)
+
+            total_ce_oi += ce_oi
+            total_pe_oi += pe_oi
+
+            if ce_oi > max_ce_oi:
+                max_ce_oi = ce_oi
+                call_wall = stk
+
+            if pe_oi > max_pe_oi:
+                max_pe_oi = pe_oi
+                put_wall = stk
+
+        pcr = (total_pe_oi / total_ce_oi) if total_ce_oi > 0 else 1.0
+        return {"call_wall": call_wall, "put_wall": put_wall, "pcr": pcr}
 
     def get_option_chain(self, underlying: str, expiry: str) -> dict:
         """Fetch full option chain dict from Redis (mapping strike -> {'CE': sym, 'PE': sym})."""

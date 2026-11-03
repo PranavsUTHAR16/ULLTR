@@ -18,17 +18,22 @@ class ForwardTestPosition:
     lot_size: int
     sl_mult: float              # e.g., 1.75, 2.00 (0.0 for spot-based SL)
     sl_price: float             # entry_price * sl_mult or spot SL
+    target_price: float = 0.0   # e.g., Take Profit price (0.0 if disabled)
     delta: float = 0.0
-    status: str = "OPEN"        # 'OPEN', 'SL_HIT', 'TP_HIT', 'TSMOM_EXIT', 'EOD_EXIT'
+    status: str = "OPEN"        # 'OPEN', 'SL_HIT', 'TARGET_HIT', 'TP_HIT', 'TSMOM_EXIT', 'EOD_EXIT', 'WING_ROLLED'
     exit_price: Optional[float] = None
     exit_time: Optional[str] = None
     pnl: float = 0.0
     
     # Dynamic DTE Spot-Engine Fields
-    direction: str = ""         # 'BUY' (Short PE) or 'SELL' (Short CE)
+    direction: str = ""         # 'BUY' (Short PE or Long CE) or 'SELL' (Short CE or Long PE)
     spot_entry_price: float = 0.0
     spot_sl_price: float = 0.0
     spot_tp_price: float = 0.0
+
+    # Broker Execution Telemetry
+    broker_order_id: str = ""
+    broker_status: str = ""     # 'FILLED', 'MARGIN_REJECTED', 'ORDER_ERROR', 'SIMULATED'
 
     @property
     def total_qty(self) -> int:
@@ -38,7 +43,7 @@ class ForwardTestPosition:
     def is_buy(self) -> bool:
         if "BUY" in self.leg_type:
             return True
-        if "SELL" in self.leg_type:
+        if "SELL" in self.leg_type or "PRIMARY" in self.leg_type or "SECONDARY" in self.leg_type:
             return False
         return getattr(self, "direction", "") == "BUY"
 
@@ -50,35 +55,58 @@ class ForwardTestPosition:
 
     def update_price(self, new_price: float) -> Tuple[bool, str]:
         """
-        Updates current price, recalculates PnL, and checks for option SL breach or 80% Take-Profit decay.
-        Returns (triggered: bool, reason: str).
+        Updates live current price and recalculates unrealized MTM PnL.
+        NOTE: Strictly does NOT trigger SL or Target on intra-candle ticks / streaming quotes.
+        SL and Target triggers are evaluated strictly on candle close via check_candle_close().
         """
         if self.status != "OPEN":
             return False, ""
             
         self.current_price = new_price
         self.pnl = self._calc_pnl(self.current_price)
-        
-        # 1. Check Stop Loss breach only if sl_mult > 0 and sl_price > 0
+        return False, ""
+
+    def check_candle_close(self, candle_close_price: float, timestamp_str: Optional[str] = None) -> Tuple[bool, str]:
+        """
+        Strictly evaluates Stop Loss and Profit Target breaches ON CONFIRMED CANDLE CLOSE.
+        Returns (triggered: bool, reason: str).
+        """
+        if self.status != "OPEN":
+            return False, ""
+
+        self.current_price = candle_close_price
+        self.pnl = self._calc_pnl(self.current_price)
+
+        # 1. Stop Loss breach check strictly on candle close
         if self.sl_mult > 0 and self.sl_price > 0:
-            if self.is_buy and self.current_price <= self.sl_price:
+            if self.is_buy and candle_close_price <= self.sl_price:
                 self.status = "SL_HIT"
-                self.exit_price = self.sl_price
+                self.exit_price = candle_close_price
+                self.exit_time = timestamp_str
                 self.pnl = self._calc_pnl(self.exit_price)
                 return True, "SL_HIT"
-            elif not self.is_buy and self.current_price >= self.sl_price:
+            elif not self.is_buy and candle_close_price >= self.sl_price:
                 self.status = "SL_HIT"
-                self.exit_price = self.sl_price
+                self.exit_price = candle_close_price
+                self.exit_time = timestamp_str
                 self.pnl = self._calc_pnl(self.exit_price)
                 return True, "SL_HIT"
 
-        # Note: Strategy 6 has no 80% decay TP exit (holds until SL or 15:00 EOD squareoff)
-        if self.model_id != "STRATEGY_6" and not self.is_buy and self.entry_price >= 5.0 and self.current_price <= self.entry_price * 0.20:
-            self.status = "TP_HIT"
-            self.exit_price = self.current_price
-            self.pnl = self._calc_pnl(self.exit_price)
-            return True, "TP_HIT"
-            
+        # 2. Profit Target breach check strictly on candle close
+        if self.target_price > 0:
+            if self.is_buy and candle_close_price >= self.target_price:
+                self.status = "TARGET_HIT"
+                self.exit_price = candle_close_price
+                self.exit_time = timestamp_str
+                self.pnl = self._calc_pnl(self.exit_price)
+                return True, "TARGET_HIT"
+            elif not self.is_buy and candle_close_price <= self.target_price:
+                self.status = "TARGET_HIT"
+                self.exit_price = candle_close_price
+                self.exit_time = timestamp_str
+                self.pnl = self._calc_pnl(self.exit_price)
+                return True, "TARGET_HIT"
+
         return False, ""
 
     def close_eod(self, exit_price: float):
