@@ -132,25 +132,32 @@ def run_live(engine: MultiModelEngine):
             time.sleep(5.0)
 
 def run_dry_run(engine: MultiModelEngine):
-    """Simulates Model V8 Barbell Portfolio (Model V6.6 + Option Buying <=155)."""
+    """Simulates Model V6.6 Volatility Selling Forward Tester (Strategy 6 @ 20 Lots)."""
     s6_lots = engine.config.strategy6.total_lots
+    ob_enabled = getattr(engine.config.option_buying, "enabled", False)
     print("=" * 85)
-    print(f"🏃 RUNNING MODEL V8 BARBELL PORTFOLIO DRY-RUN SIMULATION")
-    print(f"  • Tranche 1: STRATEGY_6 / Model V6.6 (Theta Seller @ {s6_lots} Lots / ₹50L Cap)")
-    print(f"  • Tranche 2: OPTION_BUYING (Long Convexity <=155 Premium / 2-20 Dynamic Lots)")
+    if ob_enabled:
+        print(f"🏃 RUNNING MODEL V8 BARBELL PORTFOLIO DRY-RUN SIMULATION")
+        print(f"  • Tranche 1: STRATEGY_6 / Model V6.6 (Theta Seller @ {s6_lots} Lots / ₹50L Cap)")
+        print(f"  • Tranche 2: OPTION_BUYING (Long Convexity <=155 Premium / 2-20 Dynamic Lots)")
+    else:
+        print(f"🏃 RUNNING MODEL V6.6 VOLATILITY SELLING DRY-RUN SIMULATION")
+        print(f"  • Model V6.6: STRATEGY_6 (Adaptive Volatility Selling @ {s6_lots} Lots / ₹50L Cap)")
+        print(f"  • Option Buying: [DISCONTINUED / DISABLED]")
     print("=" * 85)
     
     print(f"\nStep 1: Simulating Strategy 6 09:18 AM Entry ({s6_lots} Lots)...")
     engine.execute_0918_dual_model_entry()
     
-    print("\nStep 2: Simulating 5-Minute Candle Close Check for Option Buying...")
-    engine.on_5m_candle_close()
+    if ob_enabled:
+        print("\nStep 2: Simulating 5-Minute Candle Close Check for Option Buying...")
+        engine.on_5m_candle_close()
 
     time.sleep(1.0)
     engine.render_dashboard()
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Forward Tester (Model 1: Strategy 6 [20 Lots])")
+    parser = argparse.ArgumentParser(description="Forward Tester (Model V6.6: Strategy 6 [20 Lots])")
     parser.add_argument("--dry-run", action="store_true", help="Run in dry-run simulation mode")
     parser.add_argument("--live", action="store_true", help="Run in live continuous polling mode")
     args = parser.parse_args()

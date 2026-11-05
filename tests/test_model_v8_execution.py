@@ -233,15 +233,15 @@ def test_option_buying_5m_candle_close_exits():
 
 
 def test_multi_model_engine_barbell_portfolio():
-    """Verify MultiModelEngine runs with Model 07 retired and Option Buying active."""
+    """Verify MultiModelEngine defaults to pure Model V6.6 (Model 07 retired and Option Buying discontinued)."""
     config = MultiModelConfig()
     assert config.model_07.enabled is False, "Model 07 must be disabled"
-    assert config.option_buying.enabled is True, "Option Buying must be enabled"
+    assert config.option_buying.enabled is False, "Option Buying must be discontinued per user specification"
 
     engine = MultiModelEngine(config=config, dry_run=True)
     assert engine.model07 is None, "Model 07 should be decommissioned"
-    assert engine.strategy6 is not None
-    assert engine.option_buying is not None
+    assert engine.strategy6 is not None, "Strategy 6 must be active"
+    assert engine.option_buying is None, "Option Buying must be None when discontinued"
 
     # Test PnL calculation routing
     s6_real, s6_unreal, s6_tot = engine.calculate_model_pnl("STRATEGY_6")
@@ -249,6 +249,7 @@ def test_multi_model_engine_barbell_portfolio():
     m7_real, m7_unreal, m7_tot = engine.calculate_model_pnl("MODEL_07")
 
     assert m7_tot == 0.0, "Retired Model 07 PnL must be 0"
+    assert ob_tot == 0.0, "Discontinued Option Buying PnL must be 0"
 
 
 def test_order_pressed_to_broker_on_insufficient_margin():

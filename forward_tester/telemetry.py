@@ -204,7 +204,17 @@ class TickPnLTelemetryStreamer:
         now_t = time.time()
         # 1. Calculate PnLs
         s6_real, s6_unreal, s6_tot = engine.calculate_model_pnl("STRATEGY_6")
-        ob_real, ob_unreal, ob_tot = engine.calculate_model_pnl("OPTION_BUYING")
+        ob_enabled = (
+            getattr(getattr(engine, "config", None), "option_buying", None)
+            and getattr(engine.config.option_buying, "enabled", False)
+            and hasattr(engine, "option_buying")
+            and engine.option_buying is not None
+        )
+        if ob_enabled:
+            ob_real, ob_unreal, ob_tot = engine.calculate_model_pnl("OPTION_BUYING")
+        else:
+            ob_real, ob_unreal, ob_tot = 0.0, 0.0, 0.0
+
         comb_real = s6_real + ob_real
         comb_unreal = s6_unreal + ob_unreal
         comb_tot = s6_tot + ob_tot
@@ -213,7 +223,7 @@ class TickPnLTelemetryStreamer:
         pnl_changed = (
             abs(comb_tot - self._last_total_pnl.get("COMBINED", -999999.0)) > 0.01
             or abs(s6_tot - self._last_total_pnl.get("STRATEGY_6", -999999.0)) > 0.01
-            or abs(ob_tot - self._last_total_pnl.get("OPTION_BUYING", -999999.0)) > 0.01
+            or (ob_enabled and abs(ob_tot - self._last_total_pnl.get("OPTION_BUYING", -999999.0)) > 0.01)
         )
 
         if not force and not pnl_changed and (now_t - self._last_emit_time) < self.min_emit_interval_sec:
@@ -264,12 +274,13 @@ class TickPnLTelemetryStreamer:
             "STRATEGY_6", s6_real, s6_unreal, s6_tot, s6_lots, s6_legs, spot_px,
             timestamp=now_dt
         )
-        self.record_pnl(
-            "OPTION_BUYING", ob_real, ob_unreal, ob_tot, ob_lots, ob_legs, spot_px,
-            spot_twap=ob_twap, upper_band=ob_ub, lower_band=ob_lb, call_wall=ob_cw, put_wall=ob_pw,
-            pcr=ob_pcr, entry_premium=ob_ep, option_price=ob_px, option_strike=ob_stk,
-            option_type=ob_type, signal_engine=ob_engine, timestamp=now_dt
-        )
+        if ob_enabled:
+            self.record_pnl(
+                "OPTION_BUYING", ob_real, ob_unreal, ob_tot, ob_lots, ob_legs, spot_px,
+                spot_twap=ob_twap, upper_band=ob_ub, lower_band=ob_lb, call_wall=ob_cw, put_wall=ob_pw,
+                pcr=ob_pcr, entry_premium=ob_ep, option_price=ob_px, option_strike=ob_stk,
+                option_type=ob_type, signal_engine=ob_engine, timestamp=now_dt
+            )
         self.record_pnl(
             "MODEL_V8_COMBINED", comb_real, comb_unreal, comb_tot, comb_lots, comb_legs, spot_px,
             timestamp=now_dt

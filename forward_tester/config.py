@@ -173,12 +173,13 @@ class Model07Config:
 class OptionBuyingConfig:
     """
     Configuration parameters for Model V8 Volatility Option Buying Engine:
+    [DISCONTINUED] Discontinued per user specification. Portfolio operates exclusively on Model V6.6.
     - Strike Premium <= 155 front weekly options.
     - 5-factor dynamic risk sizing (2 to 20 lots).
     - Fused SDHO Kinematics & GEX Gamma Wall breakout & mean-reversion signals.
     - Strict 5-minute candle close execution (TWAP cross, wall breach SL, 15:00 EOD).
     """
-    enabled: bool = True
+    enabled: bool = False
     underlying: str = "NIFTY"
     max_premium: float = 155.0
     min_lots: int = 2

@@ -55,8 +55,11 @@ class MultiModelEngine:
         # Active Strategy Engine 1: Model V6.6 (Strategy 6 Volatility Selling)
         self.strategy6 = Strategy6Model(data_client=self.data_client, config=self.config)
 
-        # Active Strategy Engine 2: Model V8 Volatility Option Buying (<= 155 premium, dynamic risk sizing)
-        self.option_buying = OptionBuyingModel(data_client=self.data_client, config=self.config)
+        # Active Strategy Engine 2: Model V8 Volatility Option Buying (Discontinued per user specification: only Model V6.6)
+        if getattr(self.config.option_buying, "enabled", False):
+            self.option_buying = OptionBuyingModel(data_client=self.data_client, config=self.config)
+        else:
+            self.option_buying = None
 
         # Model 07 retired
         self.model07 = None
@@ -111,6 +114,8 @@ class MultiModelEngine:
                     target_model = self.strategy6
                 elif model_id == "OPTION_BUYING":
                     target_model = self.option_buying
+                    if target_model is None:
+                        continue
                 else:
                     continue
 
@@ -324,37 +329,39 @@ class MultiModelEngine:
         Evaluates Option Buying signals, TWAP-cross exits, and gamma wall stops.
         """
         now_time_str = current_time_str or datetime.now().strftime("%H:%M")
+        if not getattr(self.config.option_buying, "enabled", False) or not hasattr(self, "option_buying") or not self.option_buying:
+            return
+
         if not spot_candle_5m:
             spot_candle_5m = self._fetch_latest_5m_spot_candle()
 
         ob_action = None
-        if hasattr(self, "option_buying") and self.option_buying:
-            prev_active_ob_ids = {id(p) for p in self.option_buying.active_positions}
-            ob_action = self.option_buying.on_5m_candle_close(now_time_str, spot_candle_5m)
+        prev_active_ob_ids = {id(p) for p in self.option_buying.active_positions}
+        ob_action = self.option_buying.on_5m_candle_close(now_time_str, spot_candle_5m)
 
-            # Send closing orders for exited Option Buying positions
-            closed_ob = [p for p in self.option_buying.closed_positions if id(p) in prev_active_ob_ids]
-            for pos in closed_ob:
-                closing_txn = "SELL" if pos.is_buy else "BUY"
-                self._press_broker_order(
-                    instrument_token=pos.symbol,
-                    quantity=pos.total_qty,
-                    transaction_type=closing_txn,
-                    tag="OPTION_BUYING_EXIT",
-                    position=pos
-                )
+        # Send closing orders for exited Option Buying positions
+        closed_ob = [p for p in self.option_buying.closed_positions if id(p) in prev_active_ob_ids]
+        for pos in closed_ob:
+            closing_txn = "SELL" if pos.is_buy else "BUY"
+            self._press_broker_order(
+                instrument_token=pos.symbol,
+                quantity=pos.total_qty,
+                transaction_type=closing_txn,
+                tag="OPTION_BUYING_EXIT",
+                position=pos
+            )
 
-            # Send opening orders for new Option Buying positions
-            new_ob = [p for p in self.option_buying.active_positions if id(p) not in prev_active_ob_ids]
-            for pos in new_ob:
-                txn = "BUY" if pos.is_buy else "SELL"
-                self._press_broker_order(
-                    instrument_token=pos.symbol,
-                    quantity=pos.total_qty,
-                    transaction_type=txn,
-                    tag="OPTION_BUYING_ENTRY",
-                    position=pos
-                )
+        # Send opening orders for new Option Buying positions
+        new_ob = [p for p in self.option_buying.active_positions if id(p) not in prev_active_ob_ids]
+        for pos in new_ob:
+            txn = "BUY" if pos.is_buy else "SELL"
+            self._press_broker_order(
+                instrument_token=pos.symbol,
+                quantity=pos.total_qty,
+                transaction_type=txn,
+                tag="OPTION_BUYING_ENTRY",
+                position=pos
+            )
 
         if ob_action:
             self.log_trade_execution()
@@ -430,25 +437,31 @@ class MultiModelEngine:
         return 0.0, 0.0, 0.0
 
     def render_dashboard(self):
-        """Renders rich real-time terminal telemetry status dashboard for Model V8 Barbell Portfolio."""
+        """Renders rich real-time terminal telemetry status dashboard for Model V6.6."""
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         s6_real, s6_unreal, s6_tot = self.calculate_model_pnl("STRATEGY_6")
         s6_lots = self.config.strategy6.total_lots
+        ob_enabled = getattr(self.config.option_buying, "enabled", False) and hasattr(self, "option_buying") and self.option_buying
 
-        ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
-        ob_lots = sum(p.lots for p in self.option_buying.active_positions) if hasattr(self, "option_buying") else 0
+        if ob_enabled:
+            ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
+            ob_lots = sum(p.lots for p in self.option_buying.active_positions)
+            comb_tot = s6_tot + ob_tot
 
-        comb_tot = s6_tot + ob_tot
-
-        print(f"\n🚀 MODEL V8 MULTI-MODEL LIVE FORWARD TESTER | {now_str}")
-        print("=" * 85)
-        print(f"Model V6.6: {self.strategy6.underlying} ({self.strategy6.regime[0]}-{self.strategy6.regime[1]}) | DTE: {self.strategy6.dte}")
-        if hasattr(self, "option_buying") and self.option_buying:
+            print(f"\n🚀 MODEL V8 MULTI-MODEL LIVE FORWARD TESTER | {now_str}")
+            print("=" * 85)
+            print(f"Model V6.6: {self.strategy6.underlying} ({self.strategy6.regime[0]}-{self.strategy6.regime[1]}) | DTE: {self.strategy6.dte}")
             print(f"Option Buy: NIFTY (<=155 Dynamic Risk) | DTE: {self.option_buying.dte} | Trades Today: {self.option_buying.day_trade_count}/{self.option_buying.max_trades_per_day}")
-        print("-" * 85)
-        print(f"📊 MODEL V6.6 [STRATEGY_6] ({s6_lots} Lots) : ₹{s6_tot:+,.2f} (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})")
-        print(f"📊 MODEL V8 [OPTION_BUYING] ({ob_lots} Lots) : ₹{ob_tot:+,.2f} (Realized: ₹{ob_real:+,.2f} | Unrealized: ₹{ob_unreal:+,.2f})")
-        print(f"💰 COMBINED MODEL V8 BARBELL PnL : ₹{comb_tot:+,.2f}")
+            print("-" * 85)
+            print(f"📊 MODEL V6.6 [STRATEGY_6] ({s6_lots} Lots) : ₹{s6_tot:+,.2f} (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})")
+            print(f"📊 MODEL V8 [OPTION_BUYING] ({ob_lots} Lots) : ₹{ob_tot:+,.2f} (Realized: ₹{ob_real:+,.2f} | Unrealized: ₹{ob_unreal:+,.2f})")
+            print(f"💰 COMBINED MODEL V8 BARBELL PnL : ₹{comb_tot:+,.2f}")
+        else:
+            print(f"\n🚀 MODEL V6.6 LIVE FORWARD TESTER (VOLATILITY SELLING) | {now_str}")
+            print("=" * 85)
+            print(f"Model V6.6: {self.strategy6.underlying} ({self.strategy6.regime[0]}-{self.strategy6.regime[1]}) | DTE: {self.strategy6.dte}")
+            print("-" * 85)
+            print(f"📊 MODEL V6.6 [STRATEGY_6] ({s6_lots} Lots) : ₹{s6_tot:+,.2f} (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})")
         print("-" * 85)
         print("ACTIVE POSITIONS:")
         if not self.active_positions:
@@ -521,6 +534,8 @@ class MultiModelEngine:
 
     def _send_telegram_option_buying_broadcast(self, action_dict: Dict[str, Any]):
         """Sends rich Telegram alert when Option Buying entry executes."""
+        if not getattr(self.config.option_buying, "enabled", False):
+            return
         msg = (
             f"🎯 <b>MODEL V8 OPTION BUYING ENTRY</b>\n"
             f"📅 Date: <b>{self.current_date}</b>\n"

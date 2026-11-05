@@ -173,6 +173,10 @@ class OptionBuyingModel(BaseTradingModel):
         # 1. Evaluate exits for active positions
         self._evaluate_5m_exits(current_time_str, spot_candle_5m)
 
+        # If option buying is discontinued/disabled, do not enter any new positions
+        if not getattr(self.config, "enabled", True):
+            return None
+
         # 2. Hard cutoff for entries
         if current_time_str < self.config.entry_start_time or current_time_str > self.config.entry_end_time:
             return None
