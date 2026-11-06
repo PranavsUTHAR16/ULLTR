@@ -110,13 +110,8 @@ class StandaloneReconciler:
             return 0
 
     def trigger_token_refresh(self) -> bool:
-        """Executes auth.py script to refresh token."""
+        """Executes auth.py script to refresh token safely with mutex locking."""
         logging.info("Triggering automated token refresh using auth.py...")
-        if os.path.exists(TOKEN_PATH):
-            try:
-                os.remove(TOKEN_PATH)
-            except Exception as ex:
-                logging.warning(f"Failed to remove stale token file: {ex}")
         auth_script = "/Users/prana/Desktop/open_source/web/login/auth.py"
         import subprocess
         ret = subprocess.run(

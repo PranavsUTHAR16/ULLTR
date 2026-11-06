@@ -96,26 +96,28 @@ def recover_services():
     r = get_redis_client()
     
     # 2. Check token validity
-    if not os.path.exists(TOKEN_PATH):
-        log("⚠️ Access token missing. Running login/auth.py...")
+    token_valid = False
+    try:
+        if os.path.exists(TOKEN_PATH):
+            with open(TOKEN_PATH) as f:
+                token_data = json.load(f)
+                tok = token_data.get("access_token")
+                if tok and len(tok) > 20:
+                    import requests
+                    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+                    resp = requests.get("https://api.upstox.com/v2/user/profile", headers=headers, timeout=3.0)
+                    if resp.status_code == 200:
+                        token_valid = True
+                        log("✅ Access token is valid and active.")
+    except Exception as e:
+        log(f"⚠️ Error probing access token: {e}")
+
+    if not token_valid:
+        log("⚠️ Access token is missing, expired, or invalid. Running login/auth.py once...")
         try:
             subprocess.run([sys.executable, os.path.join(BASE_DIR, "login/auth.py")], check=True, cwd=BASE_DIR)
         except Exception as e:
             log(f"❌ Failed to refresh token: {e}")
-            
-    # Check if we have token today
-    try:
-        with open(TOKEN_PATH) as f:
-            token_data = json.load(f)
-            # Simple check of token field
-            if "access_token" not in token_data:
-                raise ValueError("No access_token field in token file")
-    except Exception as e:
-        log(f"⚠️ Access token is invalid or unreadable: {e}. Running login/auth.py...")
-        try:
-            subprocess.run([sys.executable, os.path.join(BASE_DIR, "login/auth.py")], check=True, cwd=BASE_DIR)
-        except Exception as auth_err:
-            log(f"❌ Failed to refresh token: {auth_err}")
             
     # 3. Check Option Chain Metadata
     today_str = datetime.now().strftime("%Y-%m-%d")

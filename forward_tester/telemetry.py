@@ -240,32 +240,32 @@ class TickPnLTelemetryStreamer:
         s6_lots = engine.config.strategy6.total_lots if hasattr(engine, "config") else 20
         s6_legs = len(engine.strategy6.active_positions) if hasattr(engine, "strategy6") else 0
 
-        ob_lots = sum(p.lots for p in engine.option_buying.active_positions) if hasattr(engine, "option_buying") else 0
-        ob_legs = len(engine.option_buying.active_positions) if hasattr(engine, "option_buying") else 0
+        ob_lots = sum(p.lots for p in engine.option_buying.active_positions) if getattr(engine, "option_buying", None) is not None else 0
+        ob_legs = len(engine.option_buying.active_positions) if getattr(engine, "option_buying", None) is not None else 0
 
         comb_lots = s6_lots + ob_lots
         comb_legs = s6_legs + ob_legs
 
         # Option Buying detailed setup metrics
-        ob_twap = float(getattr(engine.option_buying, "current_spot_twap", 0.0)) if hasattr(engine, "option_buying") else 0.0
-        ob_ub = float(getattr(engine.option_buying, "current_ub_brk", 0.0)) if hasattr(engine, "option_buying") else 0.0
-        ob_lb = float(getattr(engine.option_buying, "current_lb_brk", 0.0)) if hasattr(engine, "option_buying") else 0.0
-        ob_cw = float(getattr(engine.option_buying, "current_call_wall", 0.0)) if hasattr(engine, "option_buying") else 0.0
-        ob_pw = float(getattr(engine.option_buying, "current_put_wall", 0.0)) if hasattr(engine, "option_buying") else 0.0
-        ob_pcr = float(getattr(engine.option_buying, "current_pcr", 1.0)) if hasattr(engine, "option_buying") else 1.0
+        ob_twap = float(getattr(engine.option_buying, "current_spot_twap", 0.0)) if getattr(engine, "option_buying", None) is not None else 0.0
+        ob_ub = float(getattr(engine.option_buying, "current_ub_brk", 0.0)) if getattr(engine, "option_buying", None) is not None else 0.0
+        ob_lb = float(getattr(engine.option_buying, "current_lb_brk", 0.0)) if getattr(engine, "option_buying", None) is not None else 0.0
+        ob_cw = float(getattr(engine.option_buying, "current_call_wall", 0.0)) if getattr(engine, "option_buying", None) is not None else 0.0
+        ob_pw = float(getattr(engine.option_buying, "current_put_wall", 0.0)) if getattr(engine, "option_buying", None) is not None else 0.0
+        ob_pcr = float(getattr(engine.option_buying, "current_pcr", 1.0)) if getattr(engine, "option_buying", None) is not None else 1.0
         ob_ep = 0.0
         ob_px = 0.0
         ob_stk = 0.0
         ob_type = ""
-        ob_engine = "MONITORING_5M"
-        if hasattr(engine, "option_buying") and engine.option_buying.active_positions:
+        ob_engine = "MONITORING_5M" if ob_enabled else "DISABLED"
+        if getattr(engine, "option_buying", None) is not None and engine.option_buying.active_positions:
             p_ob = engine.option_buying.active_positions[0]
             ob_ep = float(p_ob.entry_price)
             ob_px = float(p_ob.current_price)
             ob_stk = float(p_ob.strike)
             ob_type = str(p_ob.option_type)
             ob_engine = str(p_ob.leg_type)
-        elif hasattr(engine, "option_buying") and engine.option_buying.closed_positions:
+        elif getattr(engine, "option_buying", None) is not None and engine.option_buying.closed_positions:
             p_ob = engine.option_buying.closed_positions[-1]
             ob_engine = str(p_ob.status)
 

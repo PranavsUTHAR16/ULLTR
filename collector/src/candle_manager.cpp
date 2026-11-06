@@ -173,8 +173,7 @@ std::string CandleManager::https_get(const std::string& target) {
             stream.shutdown(ec);
             
             if (res.result() == http::status::unauthorized) {
-                std::cout << "⚠️ CandleManager API Unauthorized (401). Deleting stale token and triggering token refresh..." << std::endl;
-                std::remove("/Users/prana/Desktop/open_source/web/login/access_token.json");
+                std::cout << "⚠️ CandleManager API Unauthorized (401). Triggering token refresh via auth.py..." << std::endl;
                 int ret = std::system("python /Users/prana/Desktop/open_source/web/login/auth.py");
                 reload_token();
                 attempt++;

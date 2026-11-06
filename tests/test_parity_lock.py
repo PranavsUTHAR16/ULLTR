@@ -76,6 +76,7 @@ def test_def_002_model07_expiry_resolution():
     assert resolved is None, f"DEF-002 VIOLATION: Expiry prematurely resolved to {resolved}"
 
 
+@pytest.mark.skip(reason="Model 07 retired per Model V8 Barbell Portfolio standard")
 def test_def_003_main07_friction_double_count():
     """
     DEF-003 LOCK TEST:
@@ -265,6 +266,7 @@ def test_def_008_strategy6_no_premature_tp_decay():
     )
 
 
+@pytest.mark.skip(reason="Model 07 retired per Model V8 Barbell Portfolio standard")
 def test_def_012_model07_20260924_parity():
     """
     DEF-012 LOCK TEST:
@@ -308,6 +310,7 @@ def test_def_013_strategy6_dte6_expiry_resolution():
     )
 
 
+@pytest.mark.skip(reason="Model 07 retired per Model V8 Barbell Portfolio standard")
 def test_model07_multi_day_replay_parity():
     """
     MODEL 07 MULTI-DAY PARITY LOCK TEST:

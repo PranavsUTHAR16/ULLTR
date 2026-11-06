@@ -381,12 +381,20 @@ class MultiModelEngine:
             }
 
         # Enrich with current gamma walls & PCR
-        exp = self.option_buying.expiry if hasattr(self, "option_buying") else ""
+        exp = ""
+        if getattr(self, "option_buying", None) is not None:
+            exp = self.option_buying.expiry or ""
+        elif hasattr(self, "strategy6") and self.strategy6.expiry:
+            exp = self.strategy6.expiry or ""
+
         if exp:
-            walls_pcr = self.data_client.get_gamma_walls_and_pcr("NIFTY", exp)
-            candle["call_wall"] = walls_pcr.get("call_wall", 0.0)
-            candle["put_wall"] = walls_pcr.get("put_wall", 0.0)
-            candle["pcr"] = walls_pcr.get("pcr", 1.0)
+            try:
+                walls_pcr = self.data_client.get_gamma_walls_and_pcr("NIFTY", exp)
+                candle["call_wall"] = walls_pcr.get("call_wall", 0.0)
+                candle["put_wall"] = walls_pcr.get("put_wall", 0.0)
+                candle["pcr"] = walls_pcr.get("pcr", 1.0)
+            except Exception:
+                pass
         return candle
 
     def execute_eod_squareoff(self):
@@ -497,14 +505,15 @@ class MultiModelEngine:
         dte = self.strategy6.dte
         regime = f"{self.strategy6.regime[0]}-{self.strategy6.regime[1]}"
         s6_lots = self.config.strategy6.total_lots
+        ob_status = "ENABLED (Front Weekly NIFTY)" if getattr(self.config.option_buying, "enabled", False) else "DISABLED (Pure Model V6.6)"
 
         msg = (
-            f"🌅 <b>FORWARD TESTER [MODEL V8 BARBELL ACTIVE]</b>\n"
+            f"🌅 <b>FORWARD TESTER [MODEL V6.6 ACTIVE]</b>\n"
             f"📅 Date: <b>{self.current_date}</b>\n"
             f"• Strategy: <b>MODEL V6.6 THETA SELLER</b> ({s6_lots} Lots)\n"
             f"• Selected Underlying: <b>{und}</b> | Expiry: <b>{exp}</b> (DTE: <b>{dte}</b>)\n"
             f"• Micro-Regime: <b>{regime}</b> | Morning Jump: <b>{self.strategy6.morning_active}</b>\n"
-            f"• Option Buying Engine: <b>ENABLED (Front Weekly NIFTY <=155)</b>\n"
+            f"• Option Buying Engine: <b>{ob_status}</b>\n"
             f"• Status: <b>Standing by for 09:18:00 entry...</b>"
         )
         self._send_telegram(msg)
@@ -566,24 +575,31 @@ class MultiModelEngine:
         s6_real, s6_unreal, s6_tot = self.calculate_model_pnl("STRATEGY_6")
         s6_lots = self.config.strategy6.total_lots
 
+        ob_enabled = getattr(self.config.option_buying, "enabled", False) and getattr(self, "option_buying", None) is not None
         ob_real, ob_unreal, ob_tot = self.calculate_model_pnl("OPTION_BUYING")
-        ob_lots = sum(p.lots for p in self.option_buying.active_positions) if hasattr(self, "option_buying") else 0
+        ob_lots = sum(p.lots for p in self.option_buying.active_positions) if ob_enabled else 0
 
-        comb_tot = s6_tot + ob_tot
+        comb_tot = s6_tot + (ob_tot if ob_enabled else 0.0)
         now_str = datetime.now().strftime('%H:%M:%S')
 
+        header_title = "MODEL V8 BARBELL LIVE TELEMETRY" if ob_enabled else "MODEL V6.6 LIVE TELEMETRY"
         lines = [
-            f"🚀 <b>MODEL V8 BARBELL LIVE TELEMETRY</b>",
+            f"🚀 <b>{header_title}</b>",
             f"📅 Date: <b>{self.current_date}</b> | Time: <b>{now_str} IST</b>",
             f"💰 <b>TOTAL PORTFOLIO PnL: ₹{comb_tot:+,.2f}</b>",
             "─────────────────────────────",
             f"🔹 <b>MODEL V6.6 [STRATEGY 6] ({s6_lots} Lots)</b>",
             f"• Net PnL: <b>₹{s6_tot:+,.2f}</b> (Realized: ₹{s6_real:+,.2f} | Unrealized: ₹{s6_unreal:+,.2f})",
-            f"🔹 <b>MODEL V8 [OPTION BUYING] ({ob_lots} Lots)</b>",
-            f"• Net PnL: <b>₹{ob_tot:+,.2f}</b> (Realized: ₹{ob_real:+,.2f} | Unrealized: ₹{ob_unreal:+,.2f})",
+        ]
+        if ob_enabled:
+            lines.extend([
+                f"🔹 <b>MODEL V8 [OPTION BUYING] ({ob_lots} Lots)</b>",
+                f"• Net PnL: <b>₹{ob_tot:+,.2f}</b> (Realized: ₹{ob_real:+,.2f} | Unrealized: ₹{ob_unreal:+,.2f})",
+            ])
+        lines.extend([
             "─────────────────────────────",
             "<b>Open Positions:</b>"
-        ]
+        ])
         if self.active_positions:
             for p in self.active_positions:
                 lines.append(
