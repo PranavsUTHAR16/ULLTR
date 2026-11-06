@@ -171,15 +171,15 @@ def test_model_v6_6_safe_wing_harvesting():
 
     closed = model.on_1m_candle_close("10:15", candle_closes=candle_closes)
 
-    # CE stopped out, PE harvested
-    assert len(closed) == 2
+    # CE stopped out, PE remains open to capture theta decay to EOD
+    assert len(closed) == 1
     assert ce_pos.status == "SL_HIT"
-    assert pe_pos.status == "WING_HARVESTED"
+    assert pe_pos.status == "OPEN"
+    assert pe_pos in model.active_positions
 
-    # Rolled wing created
-    assert len(model.active_positions) == 1
-    rolled_wing = model.active_positions[0]
-    assert rolled_wing.leg_type == "ROLLED_WING"
+    # Rolled wing created alongside surviving PE leg
+    assert len(model.active_positions) == 2
+    rolled_wing = [p for p in model.active_positions if p.leg_type == "ROLLED_WING"][0]
     assert rolled_wing.option_type == "PE"
     assert rolled_wing.strike == 23500.0
     assert rolled_wing.entry_price == 12.20

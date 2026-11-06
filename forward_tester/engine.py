@@ -320,6 +320,17 @@ class MultiModelEngine:
                     tag="MODEL_V6_6_WING_ROLL",
                     position=wing
                 )
+                msg = (
+                    f"🛡️ <b>MODEL V6.6 SAFE WING HARVEST</b>\n"
+                    f"📅 Date: <b>{self.current_date}</b>\n"
+                    f"• Directional Confirmation: Trend confirmed post-SL\n"
+                    f"• Action: <b>SELL {wing.underlying} {wing.strike:.0f} {wing.option_type}</b>\n"
+                    f"• Lots: <b>{wing.lots} Lots</b> ({wing.total_qty} Qty)\n"
+                    f"• Entry Premium: <b>₹{wing.entry_price:.2f}</b>\n"
+                    f"• Stop Loss: <b>₹{wing.sl_price:.2f} (1.75x)</b>\n"
+                    f"• Note: Original unthreatened opposite legs kept active to 15:00 EOD"
+                )
+                self._send_telegram(msg)
             self.log_trade_execution()
             self.send_telegram_sl_broadcast(s6_closed)
 

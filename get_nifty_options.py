@@ -152,10 +152,10 @@ def main():
         print(f"   Front Expiry: {expiry_1_str}")
         print(f"   Second Expiry: {expiry_2_str}")
 
-        # Filter strikes within +/- 3% around Spot price
-        lower_bound = config['spot_price'] * 0.97
-        upper_bound = config['spot_price'] * 1.03
-        print(f"   Strikes Range (+/- 3%): {lower_bound:.1f} to {upper_bound:.1f}")
+        # Filter strikes within +/- 5% around Spot price (safely covers 0.10 delta and ~12pt rolled wings)
+        lower_bound = config['spot_price'] * 0.95
+        upper_bound = config['spot_price'] * 1.05
+        print(f"   Strikes Range (+/- 5%): {lower_bound:.1f} to {upper_bound:.1f}")
 
         exp1_opts = options_df[
             (options_df['expiry_dt'] == expiry_1) & 

@@ -263,25 +263,9 @@ class Strategy6Model(BaseTradingModel):
         else:
             self.morning_active, self.max_abs_ret = self._detect_morning_jump(self.underlying)
 
-        lot_alloc = self.config.alloc_lr.get(self.regime, (15, 5, 2.00))
-        # Full 20 Lots Allocation (Primary lots + Secondary lots = 20)
-        p_lots = int(lot_alloc[0])
-        s_lots = int(lot_alloc[1])
-        sl_mult = float(lot_alloc[2])
-
-        if self.morning_active:
-            if self.regime in self.config.morning_amplify_keys:
-                if self.regime == ('High', 'Rising'):
-                    p_lots, s_lots, sl_mult = 13, 7, 2.00
-                elif self.regime == ('Low', 'Falling'):
-                    p_lots, s_lots, sl_mult = 14, 6, 1.75
-                elif self.regime == ('Medium', 'Falling'):
-                    p_lots, s_lots, sl_mult = 15, 5, 2.00
-                else:
-                    p_lots, s_lots, sl_mult = 15, 5, 2.00
-            elif self.regime in self.config.morning_defend_keys:
-                p_lots, s_lots, sl_mult = 5, 15, 1.75
-
+        p_delta, p_lots, s_delta, s_lots, sl_mult = resolve_strategy6_allocation(
+            self.regime, self.morning_active
+        )
         self.p_lots = p_lots
         self.s_lots = s_lots
         self.sl_mult = sl_mult
@@ -311,24 +295,24 @@ class Strategy6Model(BaseTradingModel):
 
         lot_size = self.config.sensex_lot_size if self.underlying == "SENSEX" else self.config.nifty_lot_size
 
-        # Primary Leg: 0.25Δ CE & PE
-        ce_p = select_delta_strike(df_opts, "CE", 0.25, spot_px, underlying=self.underlying)
-        pe_p = select_delta_strike(df_opts, "PE", 0.25, spot_px, underlying=self.underlying)
+        # Primary Leg: p_delta CE & PE
+        ce_p = select_delta_strike(df_opts, "CE", p_delta, spot_px, underlying=self.underlying)
+        pe_p = select_delta_strike(df_opts, "PE", p_delta, spot_px, underlying=self.underlying)
 
-        # Secondary Leg: 0.10Δ CE & PE
-        ce_s = select_delta_strike(df_opts, "CE", 0.10, spot_px, underlying=self.underlying)
-        pe_s = select_delta_strike(df_opts, "PE", 0.10, spot_px, underlying=self.underlying)
+        # Secondary Leg: s_delta CE & PE
+        ce_s = select_delta_strike(df_opts, "CE", s_delta, spot_px, underlying=self.underlying)
+        pe_s = select_delta_strike(df_opts, "PE", s_delta, spot_px, underlying=self.underlying)
 
         new_positions = []
         if ce_p and pe_p and p_lots > 0:
             new_positions.extend([
-                self._create_position(ce_p, "CE", "PRIMARY", 0.25, p_lots, lot_size, sl_mult),
-                self._create_position(pe_p, "PE", "PRIMARY", 0.25, p_lots, lot_size, sl_mult)
+                self._create_position(ce_p, "CE", "PRIMARY", p_delta, p_lots, lot_size, sl_mult),
+                self._create_position(pe_p, "PE", "PRIMARY", p_delta, p_lots, lot_size, sl_mult)
             ])
         if ce_s and pe_s and s_lots > 0:
             new_positions.extend([
-                self._create_position(ce_s, "CE", "SECONDARY", 0.10, s_lots, lot_size, sl_mult),
-                self._create_position(pe_s, "PE", "SECONDARY", 0.10, s_lots, lot_size, sl_mult)
+                self._create_position(ce_s, "CE", "SECONDARY", s_delta, s_lots, lot_size, sl_mult),
+                self._create_position(pe_s, "PE", "SECONDARY", s_delta, s_lots, lot_size, sl_mult)
             ])
 
         self.active_positions.extend(new_positions)
@@ -363,6 +347,7 @@ class Strategy6Model(BaseTradingModel):
             sl_mult=sl_mult,
             sl_price=entry_px * sl_mult,
             delta=float(opt_info.get("delta", delta)),
+            direction="SELL",
             status="OPEN"
         )
 
@@ -395,6 +380,7 @@ class Strategy6Model(BaseTradingModel):
                         "ltp": px_val,
                         "close": px_val,
                         "price": px_val,
+                        "dte": float(self.dte) if self.dte is not None else 1.0,
                         "delta": leg.get("option_greeks", {}).get("delta", 0.0) if leg.get("option_greeks") else 0.0,
                         "iv": leg.get("option_greeks", {}).get("iv", 0.15) if leg.get("option_greeks") else 0.15,
                     })
@@ -439,17 +425,21 @@ class Strategy6Model(BaseTradingModel):
 
         # 3. Model V6.6 Safe Wing Harvesting
         # If an SL was hit before 14:15 IST and safe wing has not yet rolled:
+        # Note: In Model V6.6, surviving opposite legs REMAIN OPEN to capture full theta decay to EOD.
+        # An additional safe wing (~12 pt strike) is SOLD on the surviving side with 1.75x SL.
         if sl_hit_legs and self.safe_wing_roll_enabled and not self.safe_wing_rolled:
             if current_time_str < self.safe_wing_roll_cutoff_time:
-                harvested = self._execute_safe_wing_harvesting(sl_hit_legs, current_time_str)
-                closed_this_bar.extend(harvested)
+                self._execute_safe_wing_harvesting(sl_hit_legs, current_time_str)
 
         return closed_this_bar
 
     def _execute_safe_wing_harvesting(self, sl_hit_legs: List[ForwardTestPosition], current_time_str: str) -> List[ForwardTestPosition]:
         """
         Model V6.6 Safe Wing Harvesting:
-        Closes unthreatened surviving wing and rolls to a safe ~12 pt strike with 1.75x SL.
+        When a leg hits SL before 14:15 PM, directional trend is confirmed.
+        The surviving unthreatened wing is KEPT OPEN to capture full remaining theta decay to EOD.
+        An additional safe wing (~12 pt target premium) is SOLD on the surviving side with 1.75x SL.
+        Returns newly opened rolled wing position(s) (surviving legs are NOT closed).
         """
         breached_types = {leg.option_type for leg in sl_hit_legs}
         surviving_type = "PE" if "CE" in breached_types and "PE" not in breached_types else ("CE" if "PE" in breached_types and "CE" not in breached_types else None)
@@ -464,20 +454,8 @@ class Strategy6Model(BaseTradingModel):
 
         total_lots = sum(p.lots for p in surviving_legs)
         lot_size = surviving_legs[0].lot_size
-        harvested_legs = []
 
-        # Harvest existing unthreatened wings
-        for p in surviving_legs:
-            p.status = "WING_HARVESTED"
-            p.exit_price = p.current_price
-            p.exit_time = current_time_str
-            p.pnl = p._calc_pnl(p.exit_price)
-            if p in self.active_positions:
-                self.active_positions.remove(p)
-            self.closed_positions.append(p)
-            harvested_legs.append(p)
-
-        # Query option closest to 12 pt premium
+        # Query option closest to 12 pt premium on surviving side
         roll_opt = self.data_client.find_option_closest_to_premium(
             underlying=self.underlying,
             expiry=self.expiry,
@@ -503,16 +481,17 @@ class Strategy6Model(BaseTradingModel):
                 sl_mult=self.safe_wing_sl_mult,
                 sl_price=roll_px * self.safe_wing_sl_mult,
                 delta=float(roll_opt.get("delta", 0.05)),
+                direction="SELL",
                 status="OPEN"
             )
             self.active_positions.append(new_wing)
             self.safe_wing_rolled = True
             logger.info(
-                f"🛡️ Safe Wing Harvested: Rolled {surviving_type} to Strike {new_wing.strike} "
-                f"@ ₹{roll_px:.2f} ({total_lots} lots, SL: ₹{new_wing.sl_price:.2f} [1.75x])"
+                f"🛡️ Safe Wing Harvested: Sold additional {surviving_type} Wing at Strike {new_wing.strike} "
+                f"@ ₹{roll_px:.2f} ({total_lots} lots, SL: ₹{new_wing.sl_price:.2f} [1.75x]) while holding original {surviving_type} legs to EOD"
             )
 
-        return harvested_legs
+        return []
 
     def update_and_monitor(self, current_time_str: str) -> List[ForwardTestPosition]:
         """
