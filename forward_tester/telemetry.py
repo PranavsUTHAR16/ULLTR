@@ -16,10 +16,10 @@ from typing import List, Optional, Any, Dict
 logger = logging.getLogger("TickPnLTelemetry")
 
 # Central ClickHouse Cloud cluster configuration (matching clickhouse_streamer.py)
-DEFAULT_CH_HOST = os.environ.get("CLICKHOUSE_HOST", "uwmxpy364g.ap-south-1.aws.clickhouse.cloud")
+DEFAULT_CH_HOST = os.environ.get("CLICKHOUSE_HOST", "gahpmjgubo.ap-south-1.aws.clickhouse.cloud")
 DEFAULT_CH_PORT = int(os.environ.get("CLICKHOUSE_PORT", "8443"))
 DEFAULT_CH_USER = os.environ.get("CLICKHOUSE_USER", "default")
-DEFAULT_CH_PASS = os.environ.get("CLICKHOUSE_PASSWORD", "WqJbsqU5_Odq4")
+DEFAULT_CH_PASS = os.environ.get("CLICKHOUSE_PASSWORD", "svq2lavjWYv.1")
 DEFAULT_CH_DB = os.environ.get("CLICKHOUSE_DATABASE", "default")
 
 

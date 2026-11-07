@@ -34,63 +34,76 @@ class ForwardTestDataClient:
     def get_front_expiry(self, underlying: str, as_of_date: Optional[str] = None) -> str:
         """
         Find the front weekly expiry date for the underlying 
-        currently seeded in Redis (returns YYYY-MM-DD).
+        currently seeded in Redis or ClickHouse (returns YYYY-MM-DD).
+        Strictly enforces expiry >= today_str to eliminate expired contracts.
         """
+        today_str = as_of_date or date.today().strftime("%Y-%m-%d")
+
         # Fast path: check explicit front expiry key in Redis (seeded by market replay or live feed)
         explicit_front = self.client.r.get(f"exp:{underlying.upper()}:front")
         if explicit_front:
-            return explicit_front
+            if explicit_front >= today_str:
+                return explicit_front
+            else:
+                # Expired key! Delete from Redis so it doesn't poison future lookups
+                try:
+                    self.client.r.delete(f"exp:{underlying.upper()}:front")
+                except Exception:
+                    pass
 
         if not as_of_date and hasattr(self, "_cached_expiries") and underlying in self._cached_expiries:
             exp, expire_time = self._cached_expiries[underlying]
-            if time.time() < expire_time:
+            if time.time() < expire_time and exp >= today_str:
                 return exp
 
         # Fetch keys from Redis, ignoring :meta keys
         keys = self.client.r.keys(f"chain:{underlying.upper()}:*")
-        if not keys:
-            return ""
-
-        # Filter out meta keys and sort only valid YYYY-MM-DD expiry dates
         expiries = []
-        for k in keys:
-            if ":meta" in k:
-                continue
-            suffix = k.split(":")[-1]
-            if len(suffix) == 10 and suffix.count("-") == 2:
-                expiries.append(suffix)
-        expiries.sort()
+        if keys:
+            for k in keys:
+                if ":meta" in k:
+                    continue
+                suffix = k.split(":")[-1]
+                if len(suffix) == 10 and suffix.count("-") == 2 and suffix >= today_str:
+                    expiries.append(suffix)
+            expiries.sort()
 
-        if not expiries:
-            return ""
-
-        today_str = as_of_date or date.today().strftime("%Y-%m-%d")
-        best_exp = ""
-        for exp in expiries:
-            if exp >= today_str:
-                best_exp = exp
-                break
-        if not best_exp and expiries:
+        if expiries:
             best_exp = expiries[0]
+            if not as_of_date:
+                self._cached_expiries[underlying] = (best_exp, time.time() + 60.0)
+            return best_exp
 
-        if best_exp and not as_of_date:
-            self._cached_expiries[underlying] = (best_exp, time.time() + 60.0)
-        return best_exp
+        # Fallback: query ClickHouse options / sensex_options table
+        try:
+            import clickhouse_connect
+            tbl = "sensex_options" if underlying.upper() == "SENSEX" else "options"
+            ch = clickhouse_connect.get_client(host="localhost", port=8123, username="default", password="", database="default")
+            res = ch.query(f"SELECT DISTINCT toString(expiry_date) FROM {tbl} WHERE expiry_date >= '{today_str}' ORDER BY expiry_date LIMIT 1").result_rows
+            if res and res[0][0]:
+                best_exp = str(res[0][0])
+                if not as_of_date:
+                    self._cached_expiries[underlying] = (best_exp, time.time() + 60.0)
+                return best_exp
+        except Exception:
+            pass
+
+        return ""
 
 
-    def get_option_chain_quotes(self, underlying: str, expiry: str, count: int = 15) -> dict:
+    def get_option_chain_quotes(self, underlying: str, expiry: str, count: int = 40) -> dict:
         """Get quotes around ATM strike for the given expiry."""
         return self.client.get_nearby_chain(underlying=underlying, expiry=expiry, count=count)
 
-    def find_option_closest_to_premium(self, underlying: str, expiry: str, option_type: str, target_premium: float, max_premium: Optional[float] = None) -> Optional[dict]:
+    def find_option_closest_to_premium(self, underlying: str, expiry: str, option_type: str, target_premium: float, max_premium: Optional[float] = None, as_of_date: Optional[str] = None) -> Optional[dict]:
         """
         Scans the option chain for the expiry and returns the option
         whose LTP (or close if LTP is missing) is closest to the target premium.
         If max_premium is provided, prioritizes options with premium <= max_premium.
         """
-        chain = self.get_option_chain_quotes(underlying, expiry, count=25)
+        chain = self.get_option_chain_quotes(underlying, expiry, count=40)
         if "strikes" not in chain or not chain["strikes"]:
-            return None
+            chain = {"strikes": {}}
             
         candidates = []
         for strike, leg_pair in chain["strikes"].items():
@@ -125,6 +138,37 @@ class ForwardTestDataClient:
                 })
                 
         if not candidates:
+            # Fallback to ClickHouse if Redis is cold / replay mode
+            try:
+                import clickhouse_connect
+                tbl = "sensex_options" if underlying.upper() == "SENSEX" else "options"
+                ch = clickhouse_connect.get_client(host="localhost", port=8123, username="default", password="", database="default")
+                d_str = as_of_date or date.today().strftime("%Y-%m-%d")
+                q = f"""
+                SELECT strike, option_type, close, delta, iv
+                FROM {tbl}
+                WHERE toDate(timestamp) = '{d_str}'
+                  AND expiry_date = '{expiry}'
+                  AND option_type = '{option_type.upper()}'
+                  AND toTime(timestamp) = toTime(toDateTime('1970-01-02 09:18:00'))
+                  AND close > 0
+                ORDER BY abs(close - {target_premium})
+                LIMIT 1
+                """
+                res = ch.query(q).result_rows
+                if res:
+                    stk, o_type, px, dlt, iv_val = res[0]
+                    return {
+                        "symbol": f"{underlying}_{stk:.0f}_{o_type}",
+                        "strike": float(stk),
+                        "option_type": str(o_type).upper(),
+                        "ltp": float(px),
+                        "delta": float(dlt),
+                        "theta": 0.0,
+                        "gamma": 0.0,
+                    }
+            except Exception:
+                pass
             return None
 
         if max_premium is not None:

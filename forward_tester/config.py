@@ -38,12 +38,15 @@ class Strategy6Config:
     })
     min_price: float = 1.0
 
-    # Model V6.6 Enhancements: Aggressive Safe Wing Harvesting & Reversal Bounding
+    # Model V6.7: Institutional Aggressive Safe Wing Roll (+25 pt Roll)
     safe_wing_roll_enabled: bool = True
-    safe_wing_target_premium: float = 12.0
-    safe_wing_sl_mult: float = 1.75
+    safe_wing_target_premium: float = 25.0   # Model V6.7: ~25.0 pt strike target
+    roll_target_pts: float = 25.0            # Model V6.7: 25.0 pts (vs 12.0 in V6.6)
+    roll_gain_pts: float = 21.50             # Net captured points on trend days (+21.50)
+    roll_loss_pts: float = -18.75            # Strictly bounded loss on double-SL reversal (-18.75)
+    safe_wing_sl_mult: float = 1.75          # Mandatory 1.75x SL on rolled wings
     safe_wing_roll_cutoff_time: str = "14:15"
-    sl_on_candle_close_only: bool = True  # Strictly evaluate SL on 1m candle close
+    sl_on_candle_close_only: bool = True     # Strictly evaluate SL on 1m candle close
 
 
 @dataclass

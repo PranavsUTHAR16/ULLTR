@@ -179,7 +179,7 @@ def test_model_v6_6_safe_wing_harvesting():
 
     # Rolled wing created alongside surviving PE leg
     assert len(model.active_positions) == 2
-    rolled_wing = [p for p in model.active_positions if p.leg_type == "ROLLED_WING"][0]
+    rolled_wing = [p for p in model.active_positions if "ROLL" in p.leg_type][0]
     assert rolled_wing.option_type == "PE"
     assert rolled_wing.strike == 23500.0
     assert rolled_wing.entry_price == 12.20
@@ -265,6 +265,9 @@ def test_order_pressed_to_broker_on_insufficient_margin():
     }
 
     engine = MultiModelEngine(dry_run=False, broker_gateway=mock_gw)
+    engine.log_trade_execution = MagicMock()
+    engine._send_telegram = MagicMock()
+    engine.send_telegram_sl_broadcast = MagicMock()
     dummy_pos = ForwardTestPosition(
         model_id="STRATEGY_6",
         underlying="NIFTY",
@@ -317,6 +320,9 @@ def test_candle_close_exit_orders_pressed_to_broker():
     }
 
     engine = MultiModelEngine(dry_run=False, broker_gateway=mock_gw)
+    engine.log_trade_execution = MagicMock()
+    engine._send_telegram = MagicMock()
+    engine.send_telegram_sl_broadcast = MagicMock()
     dummy_pos = ForwardTestPosition(
         model_id="STRATEGY_6",
         underlying="NIFTY",

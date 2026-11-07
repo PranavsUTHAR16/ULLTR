@@ -31,6 +31,9 @@ class ForwardTestPosition:
     spot_sl_price: float = 0.0
     spot_tp_price: float = 0.0
 
+    # Model V6.7 Tranche Architecture
+    tranche: str = "PRIMARY"    # 'PRIMARY', 'SECONDARY', 'PRIMARY_ROLL', 'SECONDARY_ROLL'
+
     # Broker Execution Telemetry
     broker_order_id: str = ""
     broker_status: str = ""     # 'FILLED', 'MARGIN_REJECTED', 'ORDER_ERROR', 'SIMULATED'
@@ -43,7 +46,7 @@ class ForwardTestPosition:
     def is_buy(self) -> bool:
         if "BUY" in self.leg_type:
             return True
-        if "SELL" in self.leg_type or "PRIMARY" in self.leg_type or "SECONDARY" in self.leg_type:
+        if "SELL" in self.leg_type or "PRIMARY" in self.leg_type or "SECONDARY" in self.leg_type or "ROLL" in self.leg_type or "WING" in self.leg_type:
             return False
         return getattr(self, "direction", "") == "BUY"
 
